@@ -6,7 +6,6 @@
 
 **Automatic earthquake location and waveform observatory for the Taiwan region, built on public seismic data.**
 
-[![Checks](https://github.com/taiwanerg/Tighnari-SeisLOC/actions/workflows/checks.yml/badge.svg)](https://github.com/taiwanerg/Tighnari-SeisLOC/actions/workflows/checks.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 ![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-3776AB.svg)
 
