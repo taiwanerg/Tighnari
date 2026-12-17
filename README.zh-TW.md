@@ -11,6 +11,8 @@
 
 [English](README.md) · 繁體中文
 
+[線上即時展示](https://tighnari.twerg.org/)
+
 </div>
 
 Tighnari-SeisLOC 接收公開測站的即時波形，以 PhaseNet 挑選 P、S 波到時，
