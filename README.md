@@ -34,7 +34,7 @@ waveforms, event records and every revision of each solution.
 | **Magnitude** | Taiwan Wood–Anderson ML; independent teleseismic Mwp as a background task |
 | **Web dashboard** | Waveforms, phase residuals, depth diagnostics, magnitude rejection reasons, map/JSON export, statistics at `/records` |
 | **Notifications** | Optional Discord webhook reports for events with a finite ML |
-| **Review** | Admin console at `/hoshi`: confirm events, override ML, annotate, flag or restore |
+| **Review** | Admin console at `/hoshi`: confirm events, override ML, annotate, flag or restore, disable stations |
 | **Mechanisms** *(experimental)* | P-wave first-motion solutions from GDMS waveforms; regional CMT / CAP and W-phase research tools |
 
 ## Quick start
@@ -64,7 +64,7 @@ precedence. Commonly used settings:
 | `TIGHNARI_DISCORD_WEBHOOK` | Discord webhook URL(s) for event reports |
 | `TIGHNARI_PUBLIC_URL` | Public origin used for canonical URLs, sitemaps and report links |
 | `TIGHNARI_MAX_STATIONS` | Maximum number of stations analysed (1–60) |
-| `TIGHNARI_EXCLUDED_CHANNELS` | Channels to ignore, e.g. `TW.KNM.10.EH` |
+| `TIGHNARI_EXCLUDED_CHANNELS` | Channels to ignore, e.g. `TW.KNM.10.EH` (stations can also be disabled in `/hoshi`) |
 | `TIGHNARI_GDMS_AUTO_DOWNLOAD` | Enable post-event GDMS waveform downloads |
 | `TIGHNARI_REGIONAL_CMT_ENABLED` | Enable the experimental regional moment-tensor task |
 
@@ -127,7 +127,7 @@ research/          Archived research summaries
 - **Horizontal amplitude combination** — Lin et al. [doi:10.1007/s44195-026-00136-x](https://doi.org/10.1007/s44195-026-00136-x)
 - **Mwp** — Tsuboi, S., Abe, K., Takano, K., & Yamanaka, Y. (1995). Rapid determination of Mw from broadband P waveforms. *Bull. Seismol. Soc. Am.*, 85(2), 606–613; Hirshorn et al. (2019), [earthquake source parameters, pp. 12–13](https://rctwg.humboldt.edu/sites/default/files/hirshorn2019_earthquakesourceparameters.pdf)
 - **Taiwan 1-D velocity model** — Wu, Y.-M., et al. (2007). *J. Geophys. Res.*, 112, B08312. [doi:10.1029/2007JB004983](https://doi.org/10.1029/2007JB004983)
-- **Travel times** — Kennett, B. L. N., & Engdahl, E. R. (1991). Traveltimes for global earthquake location and phase identification. *Geophys. J. Int.*, 105(2), 429–465 (iasp91, computed with ObsPy TauP)
+- **Travel times** — Kennett, B. L. N., & Engdahl, E. R. (1991). Traveltimes for global earthquake location and phase identification. *Geophys. J. Int.*, 105(2), 429–465 (iasp91, computed with ObsPy TauP); Taiwan 1-D crust from Wu et al. (2007), Table 1, https://doi.org/10.1029/2007JB004983 (first-motion rays); location uses the TW-PS-H14 3-D Vp/Vs model, Huang et al. (2014), *Earth Planet. Sci. Lett.*, 392, 177 (IRIS/EarthScope EMC model EMC-TW-PS-H14), through 1-D rays with a per-station 3-D correction
 - **First-motion quality** — Hardebeck, J. L., & Shearer, P. M. (2002). A new method for determining first-motion focal mechanisms. *Bull. Seismol. Soc. Am.*, 92(6), 2264–2276 (HASH); SKHASH is used for offline cross-checks
 - **Mechanism comparison** — Kagan, Y. Y. (1991). 3-D rotation of double-couple earthquake sources. *Geophys. J. Int.*, 106(3), 709–716
 - **Cut-and-Paste (CAP)** — Zhu, L., & Helmberger, D. V. (1996). Advancement in source estimation techniques using broadband regional seismograms. *Bull. Seismol. Soc. Am.*, 86(5), 1634–1641; segmented time shifts after [doi:10.1029/2005JB003775](https://doi.org/10.1029/2005JB003775)

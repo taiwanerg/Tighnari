@@ -1,5 +1,6 @@
-import { $, fmt, time, node, get, magnitude, map, drawWave, waveAmplitude, reviewLabel, depthDetailText } from "./common.js?v=20261127-best-fit-v1";
-import { agreementText, jobLines, mechanismCard, reasonLabel, selectionSummary } from "./mechanisms.js?v=20261127-cap-band-v1";
+import { $, fmt, time, node, get, magnitude, map, drawWave, waveAmplitude, reviewLabel, depthDetailText, intensityBadge } from "./common.js?v=20261216-depth-bound";
+import { mountSection } from "./section.js?v=20261216-reset";
+import { agreementText, jobLines, mechanismCard, reasonLabel, selectionSummary } from "./mechanisms.js?v=20261216-depth-bound";
 const id = decodeURIComponent(location.pathname.split("/").pop()),
   base = "/api/earthquakes/" + encodeURIComponent(id);
 let event = null,
@@ -7,8 +8,16 @@ let event = null,
   lastRevision = 0,
   waveURL = "",
   waveFrame = null,
-  waveRequest = 0;
-const travelModels = { "iasp91-first-arrival-v1": "IASP91 一維模型（初達波）" };
+  waveRequest = 0,
+  waveLayout = localStorage.getItem("tighnari-wave-layout") === "section" ? "section" : "rows",
+  sectionView = null;
+const ROWS_LEGEND = "逐站自動增益 · 速度 µm/s · 實線 P/S 為定位採用 · 虛線 P?/S? 與觸發為候選",
+  SECTION_LEGEND = "縱軸為震央距 · 黃線 P、紫線 S 為理論走時 · 實線標記為定位採用 · 虛線為候選 · 滑過測站看拾取與曲線差";
+const travelModels = {
+  "iasp91-first-arrival-v1": "IASP91 一維模型（初達波）",
+  "wu2007-first-arrival-v1": "台灣 Wu et al. (2007) 一維模型（初達波）",
+  "tw-ps-h14-3d-v1": "台灣 TW-PS-H14 三維模型（Huang et al., 2014）",
+};
 const magnitudeReasons = {
   "low-horizontal-SNR": "水平分量訊噪比不足",
   "incomplete-S-window-or-outside-domain": "S 波時窗不完整或超出適用範圍",
@@ -90,7 +99,13 @@ async function waves() {
   if (!event) return;
   const request = ++waveRequest;
   try {
-    const url = `/api/waveforms?event_id=${encodeURIComponent(id)}&include_candidates=${$("show-candidates").checked}&seconds=${$("window").value}${end !== null ? "&end=" + end : ""}&revision=${event.revision}`;
+    const section = waveLayout === "section";
+    $("layout-rows").setAttribute("aria-pressed", String(!section));
+    $("layout-section").setAttribute("aria-pressed", String(section));
+    $("wave-legend").textContent = section ? SECTION_LEGEND : ROWS_LEGEND;
+    const url = `/api/waveforms?event_id=${encodeURIComponent(id)}&include_candidates=${$("show-candidates").checked}&seconds=${$("window").value}${end !== null ? "&end=" + end : ""}&revision=${event.revision}${section ? "&layout=section&bins=1200" : ""}`;
+    // The section redraws itself on resize; remounting would drop the user's zoom.
+    if (section && sectionView && url === waveURL) return;
     const data = url === waveURL && waveFrame ? waveFrame : await get(url);
     if (request !== waveRequest) return;
     waveURL = url;
@@ -98,13 +113,35 @@ async function waves() {
     const archived = data.storage === "image";
     for (const control of ["window", "show-candidates", "earlier", "later", "reset"])
       $(control).disabled = archived;
+    // Archives made before record sections existed have only the per-station image.
+    $("layout-section").disabled = archived && !data.section_image_url;
+    sectionView?.destroy();
+    sectionView = null;
     if (archived) {
+      const sectionImage = section && data.section_image_url;
+      $("layout-rows").setAttribute("aria-pressed", String(!sectionImage));
+      $("layout-section").setAttribute("aria-pressed", String(Boolean(sectionImage)));
+      $("wave-legend").textContent = sectionImage ? SECTION_LEGEND.replace(" · 滑過測站看拾取與曲線差", "") : ROWS_LEGEND;
+      const src = sectionImage ? data.section_image_url : data.image_url;
       $("detail-waves").replaceChildren(
-        node("p", { class: "wave-note" }, `此地震已超過 24 小時，波形封存為圖片，保留最佳 ${data.stations.length} 站；此修訂不再提供原始數值與互動時間窗。`),
-        node("img", { src: data.image_url, alt: "事件最佳測站波形封存圖", class: "report-image", loading: "lazy" }),
-        node("a", { href: data.image_url, download: `${id}-r${event.revision}-waveform.png`, class: "quiet" }, "下載波形圖片"),
+        node(
+          "p",
+          { class: "wave-note" },
+          sectionImage
+            ? `此地震已超過 24 小時，震央距剖面封存為圖片（1–10 Hz 帶通，${data.section_stations.length} 站）；此修訂不再提供原始數值與互動時間窗。`
+            : `此地震已超過 24 小時，波形封存為圖片，保留最佳 ${data.stations.length} 站；此修訂不再提供原始數值與互動時間窗。` +
+                (section ? "此修訂封存時尚未產生震央距剖面。" : ""),
+        ),
+        node("img", { src, alt: sectionImage ? "事件震央距剖面封存圖" : "事件最佳測站波形封存圖", class: "report-image", loading: "lazy" }),
+        node("a", { href: src, download: `${id}-r${event.revision}-waveform${sectionImage ? "-section" : ""}.${data.image_format || "png"}`, class: "quiet" }, sectionImage ? "下載剖面圖片" : "下載波形圖片"),
       );
       $("wave-time").textContent = time(data.start) + " — " + time(data.end) + " UTC+8 · 圖片封存";
+      return;
+    }
+    if (data.layout === "section") {
+      if (data.rows.length) sectionView = mountSection($("detail-waves"), data);
+      else $("detail-waves").replaceChildren(node("p", { class: "empty" }, "此修訂沒有可繪製剖面的波形。"));
+      $("wave-time").textContent = time(data.start) + " — " + time(data.end) + " UTC+8";
       return;
     }
     $("detail-waves").replaceChildren(
@@ -133,9 +170,48 @@ async function waves() {
     );
   }
 }
-async function load() {
+let revisionHistory = null;
+// The history is independent of the shown revision, so it is requested alongside the
+// event instead of after the waveforms, and reused when another revision is selected.
+async function showRevisions(request) {
+  let revisions;
+  try {
+    revisions = await request;
+  } catch (e) {
+    if (request === revisionHistory) {
+      revisionHistory = null;
+      table("revision-rows", [["修訂歷程讀取失敗：" + e.message]]);
+    }
+    return;
+  }
+  if (request !== revisionHistory) return;
+  const selected = $("revision").value;
+  $("revision").replaceChildren(
+    node("option", { value: "" }, "最新修訂"),
+    ...revisions.map((r) =>
+      node("option", { value: r.revision }, "第 " + r.revision + " 次"),
+    ),
+  );
+  $("revision").value = selected;
+  table(
+    "revision-rows",
+    revisions.map((r) => [
+      r.revision,
+      time(r.saved_at),
+      fmt(r.lat, 4),
+      fmt(r.lon, 4),
+      depthDetailText(r),
+      fmt(magnitude(r), 2),
+      fmt(r.rms_s, 3),
+    ]),
+  );
+}
+async function load(refreshHistory = true) {
   try {
     const rev = $("revision").value;
+    if (refreshHistory || !revisionHistory) revisionHistory = get(base + "/revisions");
+    const history = revisionHistory;
+    history.catch(() => {});
     event = await get(base + (rev ? "?revision=" + rev : ""));
     lastRevision = event.revision;
     const review = event.review || {};
@@ -144,7 +220,7 @@ async function load() {
     $("review-notice").textContent = reviewText;
     $("review-notice").hidden = !reviewText;
     const compact = Boolean(event.summary_only);
-    for (const selector of ["#phases", "#magnitudes", "#waveforms", "#revisions", ".detail-tabs", "#depth-chart", "#depth-note", "#depth-diagnostics-title", ".map-view-control"])
+    for (const selector of ["#phases", "#magnitudes", "#waveforms", "#revisions", "#depth-chart", "#depth-note", "#depth-diagnostics-title", ".map-view-control"])
       document.querySelector(selector).hidden = compact;
     $("report").hidden = compact; $("summary-map").hidden = !compact; $("download-image").hidden = compact;
     if (compact) {
@@ -169,9 +245,12 @@ async function load() {
         fields.push(["資料來源", [...(sources.providers || []), ...(sources.networks?.length ? ["測網 " + sources.networks.join("、")] : [])].join(" · ")]);
       $("parameters").replaceChildren(...fields.flatMap(([key,value]) => [node("dt", {}, key), node("dd", {}, value)]));
       $("connection").textContent = "摘要已載入";
+      refreshTabs();
+      void loadIntensity();
       await map($("summary-map"), event);
       return;
     }
+    void showRevisions(history);
     $("title").textContent = event.place || "推估震央";
     $("subtitle").textContent =
       time(event.origin) +
@@ -400,30 +479,11 @@ async function load() {
         }));
     }
     depthChart();
+    refreshTabs();
+    void loadIntensity();
     void loadResearch();
     await waves();
     $("connection").textContent = "資料已載入";
-    const revisions = await get(base + "/revisions");
-    const selected = $("revision").value;
-    $("revision").replaceChildren(
-      node("option", { value: "" }, "最新修訂"),
-      ...revisions.map((r) =>
-        node("option", { value: r.revision }, "第 " + r.revision + " 次"),
-      ),
-    );
-    $("revision").value = selected;
-    table(
-      "revision-rows",
-      revisions.map((r) => [
-        r.revision,
-        time(r.saved_at),
-        fmt(r.lat, 4),
-        fmt(r.lon, 4),
-        depthDetailText(r),
-        fmt(magnitude(r), 2),
-        fmt(r.rms_s, 3),
-      ]),
-    );
   } catch (e) {
     $("connection").textContent = "讀取失敗";
     $("notice").textContent = "無法取得事件資料：" + e.message;
@@ -440,6 +500,7 @@ function setResearchPick(pick) {
 }
 function hideResearch() {
   $("research-section").hidden = true;
+  refreshTabs();
   researchKey = "";
   if (!$("revision").value) setResearchPick("");
 }
@@ -469,6 +530,7 @@ async function loadResearch() {
   if (data === undefined) return; // Keep the last result through a network error.
   if (!data || !data.candidates?.length || data.revision !== event.revision) return hideResearch();
   $("research-section").hidden = false;
+  refreshTabs();
   setResearchPick(data.selection.representative || "");
   const key = JSON.stringify(data);
   if (key === researchKey) return;
@@ -507,7 +569,7 @@ async function loadResearch() {
 }
 setInterval(loadResearch, 60000);
 document.addEventListener("visibilitychange", () => void loadResearch());
-$("revision").onchange = load;
+$("revision").onchange = () => load(false);
 $("window").onchange = waves;
 $("show-candidates").onchange = waves;
 $("earlier").onclick = () => {
@@ -522,6 +584,13 @@ $("reset").onclick = () => {
   end = null;
   waves();
 };
+for (const layout of ["rows", "section"])
+  $("layout-" + layout).onclick = () => {
+    if (waveLayout === layout) return;
+    waveLayout = layout;
+    localStorage.setItem("tighnari-wave-layout", layout);
+    waves();
+  };
 window.addEventListener("resize", () => {
   if (event?.summary_only) { map($("summary-map"), event).catch(() => {}); return; }
   if (event) {
@@ -554,5 +623,211 @@ function updateMapView() {
     (researchPick && !$("revision").value ? "&research=" + encodeURIComponent(researchPick) : "");
   $("report").src = url;
   $("download-image").href = url;
+  // The social card is always PNG; the report keeps the server's own filename.
+  if ($("map-view").value === "social") $("download-image").download = `${id}-social.png`;
+  else $("download-image").removeAttribute("download");
 }
 $("map-view").addEventListener("change", updateMapView);
+
+// ---- In-page tabs ----
+const tabs = [...document.querySelectorAll(".detail-tabs [data-tab]")];
+// Old section anchors still open the tab that now holds the section.
+const anchorTabs = {
+  location: "location", intensity: "intensity", mechanism: "mechanism",
+  waveforms: "waveforms", stations: "stations", phases: "phases",
+  revisions: "phases", magnitudes: "stations", "support-section": "stations",
+  "regional-cmt-section": "mechanism", "research-section": "mechanism",
+};
+let activeTab = "location",
+  wantedTab = anchorTabs[location.hash.slice(1)] || "location";
+function panelOf(name) {
+  return document.querySelector(`[data-panel="${name}"]`);
+}
+function tabAvailable(name) {
+  return [...panelOf(name).children].some((child) => !child.hidden);
+}
+function selectTab(name, remember = true) {
+  if (!tabAvailable(name)) name = "location";
+  activeTab = name;
+  for (const tab of tabs) {
+    const selected = tab.dataset.tab === name;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panelOf(tab.dataset.tab).hidden = !selected;
+  }
+  if (remember) history.replaceState(null, "", name === "location" ? location.pathname + location.search : "#" + name);
+  // Canvases measure their width when drawn, so redraw what just became visible.
+  if (!event) return;
+  if (name === "waveforms" && !event.summary_only) waves();
+  if (name === "location" && !event.summary_only) depthChart();
+}
+function refreshTabs() {
+  for (const tab of tabs) tab.hidden = tab.dataset.tab !== "location" && !tabAvailable(tab.dataset.tab);
+  // A linked tab may become available later (the intensity record arrives after load).
+  if (wantedTab && tabAvailable(wantedTab)) {
+    const name = wantedTab;
+    wantedTab = null;
+    selectTab(name, false);
+  } else if (!tabAvailable(activeTab)) selectTab("location", false);
+}
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    wantedTab = null;
+    selectTab(tab.dataset.tab);
+  });
+  tab.addEventListener("keydown", (e) => {
+    if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    const visible = tabs.filter((t) => !t.hidden);
+    const next = visible[(visible.indexOf(tab) + (e.key === "ArrowRight" ? 1 : visible.length - 1)) % visible.length];
+    wantedTab = null;
+    selectTab(next.dataset.tab);
+    next.focus();
+  });
+}
+selectTab("location", false);
+
+// ---- P-Alert station intensity ----
+const intensityReasons = {
+  below_level_1: "未達 1 級",
+  not_above_background: "未明顯高於事件前背景",
+  no_neighbor_confirmation: "20 km 內鄰站未同時有感",
+  isolated_below_level_2: "附近無鄰站且未達 2 級",
+  quieter_nearer_stations: "較靠近震央的測站大多更弱，不符距離衰減",
+  overlapped_by_later_event: "下一個地震的 P 波先到，無法分離",
+  overlapped_by_earlier_event: "前一個地震仍在搖晃，無法分離",
+};
+// One sentence naming the events of a sequence that were cut out of this record.
+function sequenceNote(record) {
+  const events = record.overlapping_events || [];
+  if (!events.length) return "";
+  const names = events.map((e) => {
+    const mag = Number.isFinite(e.magnitude) ? ` ML ${fmt(e.magnitude, 1)}` : "";
+    const label = `${e.relation === "later" ? "其後" : "其前"} ${time(e.origin)}${mag}`;
+    return e.id ? `<a href="/events/${encodeURIComponent(e.id)}#intensity">${label}</a>` : label;
+  });
+  const parts = [];
+  if (record.truncated_count) parts.push(`${record.truncated_count} 站於下一個地震 P 波到達前截斷`);
+  if (record.overlapped_count) parts.push(`${record.overlapped_count} 站與相鄰地震重疊而不計入`);
+  return `與相鄰地震時間重疊（${names.join("、")}），已分開擷取` + (parts.length ? "：" + parts.join("，") : "") + "。";
+}
+// Computation time plus the last manual station exclusion: either changes the record.
+function recordEdition(record) {
+  if (!record) return null;
+  const manual = record.manual_exclusions?.updated_at;
+  return manual ? `${record.computed_at}-${manual}` : String(record.computed_at);
+}
+let intensityRecord = null,
+  intensityKey = "",
+  intensityPoll = null;
+function cell(content) {
+  const td = node("td");
+  td.append(content ?? "—");
+  return td;
+}
+function intensityRows() {
+  const record = intensityRecord;
+  if (!record) return;
+  const rows = [...record.stations, ...($("intensity-show-quiet").checked ? record.quiet_stations || [] : [])];
+  $("intensity-station-rows").replaceChildren(...rows.map((s) => {
+    const tr = node("tr", s.reason ? { class: "quiet" } : {});
+    tr.append(
+      cell(s.reason ? s.intensity : intensityBadge(s.intensity_index, s.intensity)),
+      cell(fmt(s.pga_gal, 2)),
+      cell(s.id),
+      cell(s.name),
+      cell([s.county, s.town].filter(Boolean).join("") || "—"),
+      cell(fmt(s.distance_km, 1)),
+      cell(time(s.peak_time)),
+      cell(fmt(s.background_gal, 2)),
+      cell(s.floor == null ? "—" : String(s.floor)),
+      cell(s.reason ? intensityReasons[s.reason] || s.reason : s.truncated ? "有感（已截斷）" : "有感"),
+    );
+    return tr;
+  }));
+}
+function showIntensity(record) {
+  intensityRecord = record;
+  const has = Boolean(record);
+  $("intensity-section").hidden = !has;
+  $("intensity-county-section").hidden = !has;
+  $("intensity-station-section").hidden = !has;
+  refreshTabs();
+  if (!has) return;
+  const key = JSON.stringify([recordEdition(record), event?.revision]);
+  if (key === intensityKey) return;
+  intensityKey = key;
+  updateIntensityView();
+  $("download-intensity-json").href = base + "/intensity";
+  $("download-intensity-json").download = `${id}-intensity.json`;
+  const basedOn = record.revision && record.revision !== event.revision ? `（依第 ${record.revision} 次修訂的定位擷取）` : "";
+  $("intensity-note").textContent =
+    "此處仍以 PGA 換算，並非 CWA 2020 分級門檻，僅供參考。" + basedOn +
+    (record.manual_exclusions?.count ? `已人工排除 ${record.manual_exclusions.count} 站。` : "");
+  const sequence = sequenceNote(record);
+  $("intensity-sequence").hidden = !sequence;
+  $("intensity-sequence").innerHTML = sequence;
+  const top = record.max_station || {};
+  const fields = [
+    ["最大震度", intensityBadge(record.max_intensity_index, record.max_intensity)],
+    ["最大 PGA", fmt(record.max_pga_gal, 2) + " gal"],
+    ["最大震度測站", `${top.name || top.id || "—"}（${top.id || ""}${top.county ? " · " + top.county + (top.town || "") : ""}）`],
+    ["有感測站", `${record.felt_count} 站 · 共 ${record.station_count} 站有資料`],
+    ["最近測站震央距", fmt(record.nearest_station_km, 1) + " km"],
+    ["資料完整度", fmt(record.coverage * 100, 0) + "%"],
+    ["擷取時間", time(record.computed_at) + " UTC+8"],
+    ["震度資料來源", "中央研究院 P-Alert"],
+  ];
+  $("intensity-summary").replaceChildren(...fields.flatMap(([k, v]) => {
+    const dd = node("dd");
+    dd.append(v);
+    return [node("dt", {}, k), dd];
+  }));
+  $("intensity-county-rows").replaceChildren(...(record.counties || []).map((c) => {
+    const tr = node("tr");
+    const station = (record.stations || []).find((s) => s.id === c.station_id);
+    tr.append(cell(c.county), cell(intensityBadge(c.intensity_index, c.intensity)), cell(fmt(c.pga_gal, 2)),
+      cell(`${c.station}（${c.station_id}）`), cell(station?.town || "—"));
+    return tr;
+  }));
+  intensityRows();
+}
+async function fetchIntensity() {
+  try {
+    const response = await fetch(base + "/intensity", { cache: "no-store" });
+    if (response.ok) return await response.json();
+    return response.status === 404 ? null : undefined;
+  } catch {
+    return undefined;
+  }
+}
+// Records appear a few minutes after the origin, without a new location revision.
+async function loadIntensity() {
+  if (!event) return;
+  if (event.intensity || intensityRecord) {
+    const record = await fetchIntensity();
+    if (record !== undefined) showIntensity(record);
+  } else showIntensity(null);
+  const recent = Date.now() / 1000 - event.origin < 1800;
+  if (recent && !intensityPoll && !event.summary_only) {
+    intensityPoll = setInterval(async () => {
+      if (document.hidden || !event) return;
+      if (Date.now() / 1000 - event.origin > 1800) {
+        clearInterval(intensityPoll);
+        intensityPoll = null;
+      }
+      const record = await fetchIntensity();
+      if (record !== undefined && recordEdition(record) !== recordEdition(intensityRecord)) showIntensity(record);
+    }, 30000);
+  }
+}
+function updateIntensityView() {
+  if (!intensityRecord || !event) return;
+  const view = $("intensity-view").value;
+  const url = base + "/intensity-image?revision=" + event.revision + "&view=" + view +
+    "&v=" + encodeURIComponent(recordEdition(intensityRecord));
+  $("intensity-report").src = url;
+  $("download-intensity").href = url;
+  $("download-intensity").download = `${id}-intensity${view === "overview" ? "" : "-" + view}.png`;
+}
+$("intensity-view").addEventListener("change", updateIntensityView);
+$("intensity-show-quiet").addEventListener("change", intensityRows);

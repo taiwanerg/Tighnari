@@ -155,6 +155,7 @@ RESEARCH_NAMES = {
     "global_long": "全球長週期 CMT",
     "regional_cap": "區域短週期 CAP",
     "regional_cap_joint": "區域 CAP＋初動",
+    "regional_aqua": "區域長週期 CMT (AQUA)",
     "first_motion": "P 波初動",
 }
 POLARITY_CHECKS = {"consistent": "初動一致", "mixed": "初動部分不符", "conflict": "與初動衝突"}

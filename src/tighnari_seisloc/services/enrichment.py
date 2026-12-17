@@ -11,7 +11,7 @@ import numpy as np
 from ..acquisition.bats import acquire_bats
 from ..legacy.location import distance
 from ..processing.pipeline import analyze
-from ..processing.travel import Iasp91
+from ..processing.travel import locator_model
 from .reporting import report_images
 from .waveforms import load_records, save_records
 from .review import magnitude_priority_sql
@@ -182,7 +182,9 @@ class BatsEnrichment:
         archived = load_records(archive) if archive and archive.is_file() else []
         records = merge_records(archived, extra, origin)
         if self.model is None:
-            self.model = Iasp91(self.settings.root / "runtime/iasp91.npz")
+            self.model = locator_model(self.settings.root)
+            if hasattr(self.model, "prepare"):
+                self.model.prepare((r.lat, r.lon, r.elevation_m) for r in records)
         report = analyze(
             records,
             self.model,

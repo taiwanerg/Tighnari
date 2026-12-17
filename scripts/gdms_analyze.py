@@ -12,7 +12,7 @@ from tighnari_seisloc.acquisition.gdms import acquire_gdms
 from tighnari_seisloc.acquisition.fdsn import save_json
 from tighnari_seisloc.processing.pipeline import analyze
 from tighnari_seisloc.processing.focal import first_motions
-from tighnari_seisloc.processing.travel import Iasp91
+from tighnari_seisloc.processing.travel import locator_model
 from tighnari_seisloc.services.waveforms import save_records, load_records
 from tighnari_seisloc.services.mechanism_plot import mechanism_image
 from tighnari_seisloc.services.enrichment import merge_records
@@ -44,7 +44,7 @@ def main():
     save_records(measurements, out / "measurements.npz")
     report = analyze(
         records,
-        Iasp91("runtime/iasp91.npz"),
+        locator_model(),
         "phasenet",
         cache=Path(args.pick_cache) if args.pick_cache else out / "picks",
         measurement_records=measurements,

@@ -1,5 +1,5 @@
 /* Shared rendering of automatic mechanism research candidates (Hoshi and public detail page). */
-import { node, fmt } from './common.js?v=20261127-best-fit-v1';
+import { node, fmt } from './common.js?v=20261216-depth-bound';
 
 export const mechanismNames = {
   iris_cap:'IRIS 三分量位移 CMT＋站權重上限', iris_gdms_anchored:'IRIS 基線＋GDMS 補站',
@@ -8,6 +8,7 @@ export const mechanismNames = {
   global:'全球長週期 CMT', first_motion:'P 波初動',
   regional:'區域波形', joint:'初動＋S/P', joint_sh:'初動＋SH/P',
   regional_cap:'區域短週期 CAP', regional_cap_joint:'區域短週期 CAP＋初動極性',
+  regional_aqua:'區域長週期 CMT (AQUA)',
   first_motion_centroid:'P 波初動（以矩心深度重算射線）', global_long:'全球長週期 CMT（較低頻帶對照）',
 };
 export const capProfiles = {small:'小規模頻帶', moderate:'中規模頻帶', large:'長週期頻帶'};

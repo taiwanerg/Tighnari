@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#10191b" />
     <title>關於 · Tighnari</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v1" />
+    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v2" />
   </head>
   <body>
     <header>
@@ -15,21 +15,56 @@
     <main class="records-main" aria-label="關於 Tighnari">
       <article class="about-article">
         <h2>版本</h2>
-        <p>Tighnari 版本 0.2.0</p>
+        <p>Tighnari 版本 0.3.2</p>
 
         <h2>Tighnari 是什麼</h2>
         <p>Tighnari-SeisLOC 是以公開地震測站資料為基礎的臺灣地區自動地震定位系統，並自動估算臺灣附近地震的震央、深度、發震時間、地震規模、地震類型等資訊。</p>
         <p>所有結果僅供參考，非官方地震報告，也並非地震預警。任何地震資訊應以<a href="https://www.cwa.gov.tw/" target="_blank" rel="noopener">中央氣象署</a>為準。</p>
 
         <h2>Tighnari 的原理</h2>
-        <p>系統從 EarthScope SeedLink 接收公開測站的即時波形，以 PhaseNet 挑選 P 波與 S 波到時，再把多個測站的到時關聯成同一個地震事件。接著以臺灣一維速度模型反推震源位置與發震時間，並依解的穩定度給出 A～D 的品質等級。</p>
-        <p>規模以模擬 Wood–Anderson 地震儀的最大振幅計算臺灣 ML；較大的地震另以寬頻 P 波估算 Mwp。地震發生後，系統也會嘗試以 P 波初動計算震源機制，此部分仍屬實驗性結果，通過品質門檻才會顯示。</p>
+        <h3>震波處理流程</h3>
+        <ol>
+          <li><b>接收</b>：從 EarthScope SeedLink 接收公開測站的即時波形。</li>
+          <li><b>挑相</b>：以 PhaseNet 挑選 P 波與 S 波到時。</li>
+          <li><b>關聯</b>：把多個測站的到時歸為同一個地震，以 300 km 內的測站為主，300～600 km 的測站只作輔助。</li>
+          <li><b>定位</b>：以臺灣三維速度模型（TW-PS-H14，Huang et al., 2014）計算各測站走時，反推震源位置與發震時間，遠距測站權重較低，並剔除殘差過大的到時。</li>
+          <li><b>規模</b>：模擬 Wood–Anderson 地震儀的最大振幅，計算臺灣 ML；定位成功的地震另以遠距寬頻 P 波估算 Mwp。</li>
+        </ol>
+        <p>定位品質分為 A～D 四級：</p>
+        <ul>
+          <li><b>C 級（可發布）</b>：至少 4 站、6 個震相（P 波 ≥ 3），走時殘差 RMS ≤ 1.5 秒。</li>
+          <li><b>B 級</b>：高信心震相來自 ≥ 5 站，方位缺口 ≤ 240°，RMS ≤ 1.2 秒，重抽樣後水平位置變動 ≤ 30 km。</li>
+          <li><b>A 級</b>：高信心震相來自 ≥ 8 站且含 S 波，方位缺口 ≤ 180°，RMS ≤ 0.8 秒，重抽樣變動 ≤ 15 km，深度有約束。</li>
+          <li><b>D 級</b>：未達 C 級，只作為少站候選，不發布。</li>
+        </ul>
+
+        <h3>誤差與深度顯示</h3>
+        <p>自動定位都有誤差。三維速度模型的解析度有限（約 8 km 網格），遠距測站的走時誤差仍有 0.3–0.7 秒，與實際地下構造仍有落差；測站分布、挑相誤差也會影響結果。重抽樣與深度剖面只能反映選站與資料的不確定性，無法涵蓋速度模型本身的誤差。</p>
+        <p>附近沒有測站時，震源深一點或發震時間早一點都能解釋觀測到的到時，兩者無法分開。因此深度只在以下情況才顯示：</p>
+        <ul>
+          <li><b>數值（如 12.3 km）</b>：深度剖面有約束，且最近的測站距震央不超過 25 km 與「資料容許的最淺深度」1.5 倍兩者中的較大值。</li>
+          <li><b>約 N km</b>：資料無法排除震源在地表，但深度範圍在 10 km 以內，且 25 km 內有測站；數值為最佳擬合，實際可能更深。</li>
+          <li><b>很淺</b>：同上，但最佳擬合不到 1 km。</li>
+          <li><b>&lt; N km</b>：資料無法排除震源在地表，深度範圍超過 10 km 但不超過 40 km，且 25 km 內有測站；N 為深度範圍的上限。最佳擬合在這種情況下常偏淺 4–5 km，因此只顯示上限。</li>
+          <li><b>不明</b>：最近測站太遠，或深度範圍超過 40 km。詳細頁會註明原因。</li>
+        </ul>
+
+        <h3>震源機制處理流程</h3>
+        <p>震源機制仍屬實驗性結果，各方法只有通過自身門檻才列為候選。</p>
+        <ul>
+          <li><b>P 波初動</b>：判讀 P 波初動正負，以雙力偶網格搜尋最佳解。門檻：獨立測站 ≥ 10 站、方位缺口 ≤ 160°、出射角涵蓋 ≥ 25°、極性不符比例 ≤ 15%、近最佳解的差異 ≤ 35°。</li>
+          <li><b>區域短週期 CAP</b>：分段擬合區域測站的 Pnl 波與面波，頻帶依規模選擇；未通過時改用較長週期再試一次。門檻：≥ 5 站、方位缺口 ≤ 220°、波形 VR ≥ 45%、留一站 VR ≥ 30%，且抽樣與換速度模型後解保持穩定。</li>
+          <li><b>區域長週期 CMT</b>：以 0.02～0.05 Hz 波形反演矩張量。門檻：≥ 5 站、方位缺口 ≤ 200°、VR ≥ 55%、留站 VR ≥ 35%，留一站後解的差異 ≤ 30°。地震後約 10、20、40、120 分鐘依序重算，以納入陸續到齊的資料。</li>
+          <li><b>全球長週期 CMT</b>：規模 6 以上的地震，另以遠震長週期波形反演。</li>
+        </ul>
+        <p>波形解若與 P 波初動明顯衝突（不符比例 &gt; 25%）即剔除。通過的候選之間若差異超過 35°，視為多解，不選代表解。各方法都通過時依序選用：規模 6 以上優先用全球解，其次為 CAP、區域 CMT，最後是 P 波初動。</p>
 
         <h2>參考來源</h2>
         <ul>
           <li>PhaseNet：Zhu &amp; Beroza (2019), <i>Geophys. J. Int.</i>, 216(1), 261–273.</li>
           <li>臺灣 ML：Shin (1993), <i>Terr. Atmos. Ocean. Sci.</i>, 4(2), 155–170.</li>
-          <li>臺灣一維速度模型：Wu et al. (2007), <i>J. Geophys. Res.</i>, 112, B08312.</li>
+          <li>臺灣三維速度模型（定位）：Huang et al. (2014), <i>Earth Planet. Sci. Lett.</i>, 392, 177；IRIS/EarthScope EMC 模型 EMC-TW-PS-H14。</li>
+          <li>臺灣一維速度模型（初動解與波形反演）：Wu et al. (2007), <i>J. Geophys. Res.</i>, 112, B08312.</li>
           <li>Mwp：Tsuboi et al. (1995), <i>Bull. Seismol. Soc. Am.</i>, 85(2), 606–613.</li>
           <li>初動解品質：Hardebeck &amp; Shearer (2002), <i>Bull. Seismol. Soc. Am.</i>, 92(6), 2264–2276.</li>
         </ul>
@@ -42,6 +77,10 @@
           <li>中央研究院地球科學研究所</li>
           <li>GFZ GEOFON</li>
           <li>SeisBench、ObsPy、Pyrocko 開源專案的開發者與社群</li>
+          <li>RPTeS：提供自建測站資料作為定位輔助</li>
+          <li>jienweicheng：提供建議增益數值</li>
+          <li>ExpTech：提供相同類型的系統作為計算參照</li>
+          <li>地牛Wake Up!</li>
           <li>HoYoverse 原神</li>
         </ul>
 
@@ -49,11 +88,20 @@
         <p>地牛記錄小組 TWERG (Taiwan Earthquake Recording Group)</p>
         <p>原始碼：<a href="https://github.com/taiwanerg/Tighnari" target="_blank" rel="noopener">github.com/taiwanerg/Tighnari-SeisLOC</a></p>
 
+        <h2>免責聲明</h2>
+        <ul>
+          <li><b>資料來源與合理使用</b>：本網站使用的波形、測站、震度與地圖等資料，來自公開資料服務與各資料提供機構，著作權與相關權利歸原權利人所有。本網站為非營利的學術研究、教育與公益資訊用途，在著作權法合理使用範圍內引用及處理這些資料，並盡可能標示來源。如認為使用方式有不妥，請透過 <a href="https://github.com/taiwanerg/Tighnari/issues" target="_blank" rel="noopener">GitHub Issues</a> 聯繫，我們會儘速處理。</li>
+          <li><b>自動化結果可能不正確</b>：本網站所有地震資訊均由程式自動計算，多數產出報告未經人工審核。測站數量與分布、資料延遲或中斷、雜訊、自動挑相錯誤、速度模型誤差等因素，都可能使震央、深度、發震時間、規模、震度、震源機制等結果出現明顯誤差，甚至漏報、誤報，或在事後更新、撤回。</li>
+          <li><b>與其它機構的差異</b>：本網站使用的資料、方法與參數與中央氣象署及其它地震機構不同，結果出現差異屬正常現象。本網站結果不能取代官方地震報告、地震預警或防災指示，也不應作為檢討其它機構數據之用途。</li>
+          <li><b>使用者需自行判斷</b>：使用者應自行判斷資訊的正確性與適用性，並以中央氣象署等官方發布的資訊為準。請勿僅依本網站資訊作出避難、停工、交易、保險、工程或其它重大決定。</li>
+          <li><b>責任限制</b>：本網站按「現狀」提供，不保證資訊的正確性、完整性、即時性，也不保證服務不中斷。因使用或無法使用本網站或其資訊所產生的任何直接或間接損失，由使用者自行承擔，地牛記錄小組不負任何責任。</li>
+        </ul>
+
         <h2>License</h2>
         <p>本專案以 <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener">GNU Affero General Public License v3.0（AGPL-3.0）</a> 發佈。</p>
         <p>您可以自由使用、修改與散布本程式。修改後的版本若透過網路提供服務，也必須向使用者公開對應的原始碼。</p>
         <p>歡迎自由引用、轉載與使用本網站的地震資料，惟請註明出處並標記「地震資料應以中央氣象署為準」，且不得竄改或偽造數據。</p>
-        <p>第三方程式、模型權重、字型、地圖資料與 TWERG 標誌各自保留原授權。TWERG 名稱與 Logo 不在本授權範圍內。</p>
+        <p>第三方程式、模型權重、震度資料、字型、地圖資料與 TWERG 標誌各自保留原授權。TWERG 名稱與 Logo 不在本授權範圍內。</p>
       </article>
     </main>
   </body>

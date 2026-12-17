@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#10191b" />
     <title>地震記錄總覽 · Tighnari</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v1" />
+    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v2" />
   </head>
   <body>
     <header>
@@ -19,11 +19,13 @@
         <div class="records-presets" aria-label="快速日期範圍"><button type="button" data-days="7" class="active">近 7 日</button><button type="button" data-days="30">近 30 日</button><button type="button" data-days="90">近 90 日</button></div>
         <label>開始日期<input id="start-date" type="date" required /></label>
         <label>結束日期<input id="end-date" type="date" required /></label>
-        <label>資料來源<select id="record-mode"><option value="live">即時偵測</option><option value="historical">歷史回放</option><option value="all">全部來源</option></select></label>
         <label>記錄範圍<select id="record-state"><option value="located">已定位記錄</option><option value="all">含待確認候選</option></select></label>
+        <label>地震品質<select id="record-quality"><option value="all">全部</option><option value="C">C 品質以上</option><option value="B">B 品質以上</option><option value="A">A 品質以上</option></select></label>
+        <label>規模 ≥<input id="min-magnitude" type="number" min="0.1" max="9.9" step="0.1" inputmode="decimal" placeholder="不限" aria-describedby="min-magnitude-hint" /></label>
         <label class="records-magnitude-filter"><input id="exclude-no-magnitude" type="checkbox" />排除無規模地震</label>
         <button id="record-query" type="submit" class="primary-button">查詢記錄</button>
       </form>
+      <p id="min-magnitude-hint" class="sr-only">可輸入 0.1 至 9.9；填寫後會排除無規模地震</p>
       <p id="record-error" class="record-error" role="alert" hidden></p>
       <div class="records-layout">
         <section class="panel records-map-panel">
@@ -47,11 +49,11 @@
       </section>
       <section class="panel records-table-panel">
         <div class="panel-head"><h2>地震清單</h2><div class="controls"><span id="record-page" class="muted"></span><button id="record-prev" type="button">上一頁</button><button id="record-next" type="button">下一頁</button></div></div>
-        <div class="table-scroll"><table class="records-table"><thead><tr><th>發生時間 UTC+8</th><th>震央位置 / 經緯度</th><th>規模</th><th>深度</th><th>GDMS 補強</th><th>品質</th><th>資料</th></tr></thead><tbody id="record-table"></tbody></table></div>
+        <div class="table-scroll"><table class="records-table"><thead><tr><th>發生時間 UTC+8</th><th>震央位置 / 經緯度</th><th>規模</th><th>深度</th><th>P-Alert 震度</th><th>GDMS 補強</th><th>品質</th><th>資料</th></tr></thead><tbody id="record-table"></tbody></table></div>
 
       </section>
       <footer class="page-footer">地震資訊請以中央氣象署為準。本研究使用氣象署地震及地球物理資料管理系統的觀測資料，資料公開網址為https://gdms.cwa.gov.tw。</footer>
     </main>
-    <script type="module" src="/static/records.js?v=20261127-best-fit-v1"></script>
+    <script type="module" src="/static/records.js?v=20261216-depth-bound"></script>
   </body>
 </html>

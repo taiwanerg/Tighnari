@@ -1,12 +1,18 @@
-"""Single-operator Hoshi backend. Credentials never enter public responses.
+"""Hoshi backend for a few operators. Credentials never enter public responses.
 
-Reuses the local GDMS credential file. No account creation or remote GDMS login.
-Sessions are opaque, persisted as hashes, expire, and invalidate on credential
-rotation. Turnstile is verified server-side and fails closed when configured.
+Uses its own credential file holding one scrypt-hash line per account (see hash_line
+and the ``hoshi-passwd`` / ``hoshi-deluser`` commands); the GDMS login file is never
+read here. No account creation over the web. Sessions are opaque, persisted as hashes,
+expire, and invalidate when their own account's password changes or the account is
+deleted. Each session carries its verified account name, which is written into the edit
+audit and into successful login/logout records; a failed attempt records no name. Turnstile is verified server-side and fails closed when
+configured. Login outcomes are recorded without the submitted username or password.
 """
 
 import hashlib
 import ipaddress
+import json
+import logging
 from pathlib import Path
 import secrets
 import time
@@ -26,6 +32,72 @@ SESSION_SECONDS = 8 * 3600
 WINDOW_SECONDS = 15 * 60
 MAX_ATTEMPTS = 5
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PASSWORD_FILE = "hoshi-admin.txt"
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**15, 8, 1
+SCRYPT_MAXMEM = 2**28
+LOG_DAYS, LOG_ROWS = 90, 5000
+OUTCOMES = {
+    401: "bad_credentials",
+    403: "rejected",
+    413: "invalid_request",
+    422: "invalid_request",
+    429: "rate_limited",
+    503: "unavailable",
+}
+log = logging.getLogger(__name__)
+
+
+def scrypt(password, salt, n, r, p):
+    return hashlib.scrypt(
+        password.encode(), salt=salt, n=n, r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=32
+    )
+
+
+def hash_line(username, password, n=SCRYPT_N):
+    """One credential-file line: ``username:scrypt:N:r:p:salt_hex:hash_hex``."""
+    if not username or ":" in username or username.strip() != username or len(username) > 256:
+        raise ValueError("帳號不可空白、不可含冒號或前後空白")
+    if not password or len(password) > 512:
+        raise ValueError("密碼長度須為 1–512 字元")
+    salt = secrets.token_bytes(16)
+    digest_ = scrypt(password, salt, n, SCRYPT_R, SCRYPT_P).hex()
+    return f"{username}:scrypt:{n}:{SCRYPT_R}:{SCRYPT_P}:{salt.hex()}:{digest_}"
+
+
+def read_accounts(path):
+    """Raw bytes' lines keyed by username. Any malformed or duplicate line fails closed."""
+    accounts = {}
+    for line in path.read_bytes().decode("utf-8-sig").splitlines():
+        if not (line := line.strip()):
+            continue
+        username = parse_line(line)[0]
+        if username in accounts:
+            raise ValueError("duplicate account")
+        accounts[username] = line
+    return accounts
+
+
+def line_version(line):
+    """Session binding of one account: changes when that account's password does."""
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def parse_line(line):
+    username, kind, n, r, p, salt, expected = line.split(":")
+    n, r, p = int(n), int(r), int(p)
+    if (
+        not username
+        or kind != "scrypt"
+        or n < 2**14
+        or n > 2**18
+        or n & (n - 1)
+        or not 1 <= r <= 16
+        or not 1 <= p <= 4
+        or len(salt) < 32
+        or len(expected) != 64
+    ):
+        raise ValueError()
+    return username, n, r, p, bytes.fromhex(salt), bytes.fromhex(expected)
 
 
 class LoginBody(BaseModel):
@@ -38,14 +110,28 @@ class LoginBody(BaseModel):
 class EditBody(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
     status: Literal["pending", "automatic", "confirmed"] | None = None
     comment: str | None = Field(default=None, max_length=5000)
     magnitude_override: float | None = Field(
         default=None, ge=-3, le=10, allow_inf_nan=False, strict=True
     )
     error: StrictBool | None = None
+    expire_details: StrictBool | None = None
     deleted: StrictBool | None = None
+
+
+class StationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    excluded: StrictBool
+    reason: str = Field(default="", max_length=1000)
+
+
+class ExclusionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    rule: str = Field(min_length=5, max_length=64)
+    excluded: StrictBool
+    reason: str = Field(default="", max_length=1000)
 
 
 def digest(value):
@@ -99,9 +185,12 @@ class AdminAuth:
                 or parsed.fragment
             ):
                 raise ValueError("ADMIN_LAN_ORIGINS must contain local HTTP(S) origins")
-        self.cache = None
         with store.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS admin_logins (
+                    created_at REAL NOT NULL, client TEXT NOT NULL, outcome TEXT NOT NULL,
+                    user_agent TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS admin_login_time ON admin_logins(created_at);
                 CREATE TABLE IF NOT EXISTS admin_sessions (
                     token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, credential_version TEXT NOT NULL,
                     expires REAL NOT NULL);
@@ -109,34 +198,80 @@ class AdminAuth:
                 CREATE INDEX IF NOT EXISTS admin_attempt_time ON admin_attempts(client,created_at);
                 CREATE TABLE IF NOT EXISTS admin_challenges (token_hash TEXT PRIMARY KEY, expires REAL NOT NULL);
             """)
-            db.execute(
-                "INSERT OR IGNORE INTO metadata VALUES ('hoshi_credential_salt',?)",
-                (secrets.token_hex(32),),
-            )
-            self.salt = bytes.fromhex(
-                db.execute(
-                    "SELECT value FROM metadata WHERE key='hoshi_credential_salt'"
-                ).fetchone()[0]
+            # Verified account names only; never what a failed attempt typed.
+            for table in ("admin_logins", "admin_sessions"):
+                if "username" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN username TEXT")
+        if self.config.get("ADMIN_CREDENTIALS_FILE") and not self.config.get("ADMIN_PASSWORD_FILE"):
+            log.warning(
+                "TIGHNARI_ADMIN_CREDENTIALS_FILE is no longer read; Hoshi uses "
+                "TIGHNARI_ADMIN_PASSWORD_FILE (run: tighnari-seisloc hoshi-passwd)"
             )
 
-    def credentials(self):
-        path = Path(self.config.get("ADMIN_CREDENTIALS_FILE", "login.txt"))
-        if not path.is_absolute():
-            path = self.settings.root / path
+    def resolve(self, name):
+        path = Path(name)
+        return (path if path.is_absolute() else self.settings.root / path).resolve()
+
+    def password_file(self):
+        return self.resolve(self.config.get("ADMIN_PASSWORD_FILE", DEFAULT_PASSWORD_FILE))
+
+    def read_credentials(self):
+        """Account lines keyed by username. Never plaintext."""
+        path = self.password_file()
         try:
-            raw = path.read_bytes()
-            lines = raw.decode("utf-8-sig").splitlines()
-            if len(lines) != 2 or not all(lines):
-                raise ValueError()
+            accounts = read_accounts(path)
         except (OSError, UnicodeError, ValueError):
-            raise HTTPException(503, "管理員憑證尚未設定或格式無效") from None
-        fingerprint = hashlib.sha256(raw).digest()
-        if self.cache is None or self.cache[0] != fingerprint:
-            version = hashlib.scrypt(
-                (lines[0] + "\0" + lines[1]).encode(), salt=self.salt, n=16384, r=8, p=1
-            ).hex()
-            self.cache = (fingerprint, version)
-        return self.cache[1]
+            accounts = {}
+        if not accounts:
+            raise HTTPException(503, "管理員憑證尚未設定或格式無效")
+        return accounts
+
+    def credentials(self):
+        """Session versions of every current account."""
+        return {line_version(line) for line in self.read_credentials().values()}
+
+    def verify(self, username, password):
+        accounts = self.read_credentials()
+        # An unknown username still pays the scrypt cost of a real account, so it is not faster.
+        line = accounts.get(username) or next(iter(accounts.values()))
+        _, n, r, p, salt, expected = parse_line(line)
+        supplied = scrypt(password, salt, n, r, p)
+        if not (secrets.compare_digest(supplied, expected) and username in accounts):
+            raise HTTPException(401, "帳號或密碼錯誤")
+        return line_version(line)
+
+    def record(self, request, outcome, username=None):
+        client = request.client.host if request.client else "unknown"
+        agent = request.headers.get("user-agent", "")[:200]
+        now = time.time()
+        with self.store.connect() as db:
+            db.execute(
+                "INSERT INTO admin_logins(created_at,client,outcome,user_agent,username)"
+                " VALUES (?,?,?,?,?)",
+                (now, client, outcome, agent, username),
+            )
+            db.execute("DELETE FROM admin_logins WHERE created_at<?", (now - LOG_DAYS * 86400,))
+            db.execute(
+                "DELETE FROM admin_logins WHERE rowid NOT IN "
+                "(SELECT rowid FROM admin_logins ORDER BY created_at DESC LIMIT ?)",
+                (LOG_ROWS,),
+            )
+        if username:
+            log.info("hoshi login %s by %s from %s", outcome, username, client)
+        else:
+            log.warning("hoshi login %s from %s", outcome, client)
+
+    def logins(self, limit):
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT created_at,client,outcome,user_agent,username FROM admin_logins "
+                "ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            dict(created_at=a, client=b, outcome=c, user_agent=d, username=e)
+            for a, b, c, d, e in rows
+        ]
 
     def same_origin(self, request):
         origin = request.headers.get("origin")
@@ -170,10 +305,12 @@ class AdminAuth:
         with self.store.connect() as db:
             db.execute("DELETE FROM admin_sessions WHERE expires<=?", (time.time(),))
             row = db.execute(
-                "SELECT csrf,credential_version,expires FROM admin_sessions WHERE token_hash=?",
+                "SELECT csrf,credential_version,expires,username FROM admin_sessions"
+                " WHERE token_hash=?",
                 (digest(token),),
             ).fetchone()
-        if not row or not secrets.compare_digest(row[1], self.credentials()):
+        # Sessions from before accounts were recorded carry no name; they must sign in again.
+        if not row or not row[3] or row[1] not in self.credentials():
             raise HTTPException(401, "登入已到期，請重新登入")
         if write:
             self.same_origin(request)
@@ -277,6 +414,13 @@ def install_admin(app, settings, store, publication_lock):
 
     @router.post("/api/login")
     async def login(request: Request):
+        try:
+            return await attempt_login(request)
+        except HTTPException as exc:
+            auth.record(request, OUTCOMES.get(exc.status_code, "failed"))
+            raise
+
+    async def attempt_login(request):
         auth.same_origin(request)
         # Do not use automatic FastAPI validation here: its default 422 response
         # includes rejected inputs, which can contain a password.
@@ -289,23 +433,21 @@ def install_admin(app, settings, store, publication_lock):
             body = LoginBody.model_validate_json(bytes(raw))
         except ValueError:
             raise HTTPException(422, "登入資料格式無效") from None
-        version = auth.credentials()
+        auth.credentials()
         client = auth.reserve_attempt(request)
         await auth.captcha(body.turnstile_token, request)
-        supplied = hashlib.scrypt(
-            (body.username + "\0" + body.password).encode(), salt=auth.salt, n=16384, r=8, p=1
-        ).hex()
-        if not secrets.compare_digest(version, supplied):
-            raise HTTPException(401, "帳號或密碼錯誤")
+        version = auth.verify(body.username, body.password)
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with store.connect() as db:
             db.execute("DELETE FROM admin_attempts WHERE client=?", (client,))
             db.execute("DELETE FROM admin_sessions WHERE expires<=?", (time.time(),))
             db.execute(
-                "INSERT INTO admin_sessions VALUES (?,?,?,?)",
-                (digest(token), csrf, version, time.time() + SESSION_SECONDS),
+                "INSERT INTO admin_sessions(token_hash,csrf,credential_version,expires,username)"
+                " VALUES (?,?,?,?,?)",
+                (digest(token), csrf, version, time.time() + SESSION_SECONDS, body.username),
             )
-        response = JSONResponse(dict(authenticated=True, csrf_token=csrf))
+        auth.record(request, "success", body.username)
+        response = JSONResponse(dict(authenticated=True, csrf_token=csrf, username=body.username))
         response.set_cookie(
             COOKIE,
             token,
@@ -320,15 +462,16 @@ def install_admin(app, settings, store, publication_lock):
     @router.get("/api/session")
     def session(request: Request):
         row = auth.session(request)
-        return dict(authenticated=True, csrf_token=row[0], expires=row[2])
+        return dict(authenticated=True, csrf_token=row[0], expires=row[2], username=row[3])
 
     @router.post("/api/logout")
     def logout(request: Request):
-        auth.session(request, write=True)
+        row = auth.session(request, write=True)
         with store.connect() as db:
             db.execute(
                 "DELETE FROM admin_sessions WHERE token_hash=?", (digest(request.cookies[COOKIE]),)
             )
+        auth.record(request, "logout", row[3])
         response = JSONResponse(dict(authenticated=False))
         response.delete_cookie(
             COOKIE,
@@ -338,6 +481,11 @@ def install_admin(app, settings, store, publication_lock):
             samesite="strict",
         )
         return response
+
+    @router.get("/api/logins")
+    def logins(request: Request, limit: int = Query(50, ge=1, le=200)):
+        auth.session(request)
+        return dict(items=auth.logins(limit))
 
     @router.get("/api/events")
     def events(
@@ -409,19 +557,139 @@ def install_admin(app, settings, store, publication_lock):
             raise HTTPException(404, "找不到波形擬合圖")
         return Response(path.read_bytes(), media_type="image/png")
 
+    def palert_state(eid):
+        """Every station of the computed record, each marked used or excluded."""
+        from ..processing.intensity import MIN_FELT_STATIONS, summary
+        from .palert import apply_exclusions, load_exclusions, raw_record
+
+        if store.get(eid, include_deleted=True) is None:
+            raise HTTPException(404, "找不到事件")
+        record = raw_record(settings.root, eid)
+        if record is None:
+            raise HTTPException(404, "此事件沒有 P-Alert 震度紀錄")
+        exclusions = load_exclusions(settings.root, eid)
+        manual = exclusions["stations"]
+        rows = [
+            dict(
+                row,
+                excluded=row["id"] in manual,
+                exclusion_reason=(manual.get(row["id"]) or {}).get("reason", ""),
+                excluded_at=(manual.get(row["id"]) or {}).get("excluded_at"),
+            )
+            for row in record.get("stations", []) + record.get("quiet_stations", [])
+        ]
+        published = apply_exclusions(record, exclusions)
+        return dict(
+            stations=rows,
+            published=summary(published),
+            min_felt=MIN_FELT_STATIONS,
+            updated_at=exclusions["updated_at"],
+        )
+
+    @router.get("/api/events/{eid}/intensity")
+    def palert_stations(eid: str, request: Request):
+        auth.session(request)
+        return palert_state(eid)
+
+    @router.put("/api/events/{eid}/intensity/stations/{station_id}")
+    def palert_station(eid: str, station_id: str, body: StationBody, request: Request):
+        from .palert import load_exclusions, set_excluded
+
+        actor = auth.session(request, write=True)[3]
+        state = palert_state(eid)
+        if not any(row["id"] == station_id for row in state["stations"]):
+            raise HTTPException(404, "此事件的 P-Alert 紀錄沒有這個測站")
+        before = station_id in load_exclusions(settings.root, eid)["stations"]
+        reason = body.reason.strip()
+        if before != body.excluded:
+            set_excluded(settings.root, eid, station_id, body.excluded, reason)
+            with store.connect() as db:
+                db.execute(
+                    "INSERT INTO admin_audit(event_id,created_at,action,reason,before_json,after_json,actor)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    (
+                        eid,
+                        time.time(),
+                        "palert-station",
+                        reason,
+                        json.dumps(dict(palert_station=station_id, palert_excluded=before)),
+                        json.dumps(dict(palert_station=station_id, palert_excluded=body.excluded)),
+                        actor,
+                    ),
+                )
+            log.info(
+                "hoshi P-Alert 測站 %s %s（%s，%s）",
+                station_id,
+                "不採用" if body.excluded else "恢復採用",
+                eid,
+                actor,
+            )
+        return dict(palert_state(eid), audit=store.admin_audit(eid))
+
+    @router.get("/api/events/{eid}/intensity-image")
+    def palert_image(
+        eid: str,
+        request: Request,
+        view: str = Query("overview", pattern="^(overview|closeup|social)$"),
+    ):
+        from .intensity_plot import intensity_image as render_intensity
+        from .palert import load_record
+
+        auth.session(request)
+        event = store.get(eid, include_deleted=True)
+        record = load_record(settings.root, eid) if event else None
+        if record is None:
+            raise HTTPException(404, "目前沒有可發布的 P-Alert 震度紀錄")
+        target = render_intensity(event, record, settings.root / "runtime/reports", view)
+        return Response(target.read_bytes(), media_type="image/png")
+
+    def station_state():
+        from .station_admin import overview
+
+        return overview(store, getattr(app.state, "monitor", None))
+
+    @router.get("/api/stations")
+    def stations(request: Request):
+        auth.session(request)
+        return station_state()
+
+    @router.put("/api/stations/exclusions")
+    def station_exclusion(body: ExclusionBody, request: Request):
+        from ..processing import exclusions
+
+        actor = auth.session(request, write=True)[3]
+        try:
+            rule = exclusions.normalize(body.rule)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if not body.excluded and rule in {
+            f"{n}.{s}.{loc}.{f}{c or ''}" for n, s, loc, f, c in exclusions.env_rules()
+        }:
+            raise HTTPException(
+                409, "此規則來自 .env 的 TIGHNARI_EXCLUDED_CHANNELS，需在主機上移除"
+            )
+        try:
+            changed = exclusions.set_admin_rule(rule, body.excluded, body.reason.strip(), actor)
+        except (OSError, ValueError):
+            log.exception("station exclusion file could not be updated")
+            raise HTTPException(
+                503, "測站規則檔無法讀寫，請檢查主機上的 runtime/station-exclusions.json"
+            ) from None
+        if changed:
+            log.info("hoshi 測站規則 %s %s（%s）", rule, "停用" if body.excluded else "恢復", actor)
+        return station_state()
+
     @router.patch("/api/events/{eid}")
     def edit(eid: str, body: EditBody, request: Request):
-        auth.session(request, write=True)
+        actor = auth.session(request, write=True)[3]
         changes = body.model_dump(exclude_unset=True, exclude={"expected_revision", "reason"})
-        if (
-            not changes
-            or any(v is None for k, v in changes.items() if k != "magnitude_override")
-            or not body.reason.strip()
-        ):
-            raise HTTPException(422, "請提供有效的變更及操作原因")
+        if not changes or any(v is None for k, v in changes.items() if k != "magnitude_override"):
+            raise HTTPException(422, "請提供有效的變更")
         with publication_lock:
             try:
-                event = store.review_edit(eid, changes, body.expected_revision, body.reason.strip())
+                event = store.review_edit(
+                    eid, changes, body.expected_revision, body.reason.strip(), actor
+                )
             except KeyError:
                 raise HTTPException(404, "找不到事件") from None
             except ReviewConflict as exc:

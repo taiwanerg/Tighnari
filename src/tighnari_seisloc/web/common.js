@@ -1,19 +1,38 @@
 export const $ = (id) => document.getElementById(id);
 export const fmt = (v, n = 1) => (Number.isFinite(v) ? v.toFixed(n) : "—");
-// "很淺" (like JMA's ごく浅い) is decided by the server and arrives as depth_display.
+// The server decides the depth label ("12.3 km", "約 4 km", "很淺", "< 20 km" or "不明") and sends it as
+// depth_display: a depth is shown only when a station is near enough to resolve it.
 export const VERY_SHALLOW = "很淺";
+const UNKNOWN_DEPTH = "不明";
+const isApproximate = (label) => typeof label === "string" && label.startsWith("約 ");
+const isUpperBound = (label) => typeof label === "string" && label.startsWith("< ");
+const isResolved = (e) =>
+  typeof e?.depth_display === "string" && e.depth_display.endsWith(" km") &&
+  !isApproximate(e.depth_display) && !isUpperBound(e.depth_display);
 export function depthText(e, digits = 1) {
-  if (e?.depth_status === "constrained" && Number.isFinite(e.depth_km) && e.depth_km > 0)
-    return `${fmt(e.depth_km, digits)} km`;
-  if (e?.depth_display === VERY_SHALLOW) return VERY_SHALLOW;
-  return "不明";
+  const label = e?.depth_display;
+  if (typeof label !== "string") {
+    // Live snapshots without a server label: only a constrained value counts.
+    return e?.depth_status === "constrained" && Number.isFinite(e.depth_km) && e.depth_km > 0
+      ? `${fmt(e.depth_km, digits)} km`
+      : UNKNOWN_DEPTH;
+  }
+  if (isResolved(e) && Number.isFinite(e.depth_km)) return `${fmt(e.depth_km, digits)} km`;
+  return label;
 }
 export function depthDetailText(e, digits = 1) {
   const label = depthText(e, digits);
-  if (label === VERY_SHALLOW)
-    return Number.isFinite(e?.depth_km) ? `${label} · 最佳擬合 ${fmt(Math.max(e.depth_km, 0), digits)} km` : label;
-  if (label !== "不明") return `${label} · 有約束`;
+  const best = Number.isFinite(e?.depth_km) ? `最佳擬合 ${fmt(Math.max(e.depth_km, 0), digits)} km` : "";
+  if (label === VERY_SHALLOW) return best ? `${label} · ${best}` : label;
+  if (isApproximate(label)) {
+    const range = e?.depth_range_km;
+    const span = Array.isArray(range) ? `（${Math.max(range[0], 0)}–${range[1]} km）` : "";
+    return `${label} · ${best}${span}`;
+  }
+  if (isUpperBound(label)) return `${label} · 無法排除地表，深度範圍 0–${label.slice(2)}`;
+  if (label !== UNKNOWN_DEPTH) return `${label} · 有約束`;
   const reason =
+    e?.depth_note ||
     (e?.quality_reasons || []).find((value) => value.includes("深度")) ||
     (Number.isFinite(e?.depth_km) ? "深度約束不足" : "深度資料不足");
   return `${label} · ${reason}`;
@@ -48,6 +67,14 @@ export function grade(e) {
     e.quality_grade || "D",
   );
   return n;
+}
+const intensityColors = ["#3c4d51", "#6fb7c7", "#63c98a", "#e8d85a", "#f4a43c", "#f0683a", "#d93a3a", "#b3245e", "#8c2a8f", "#6b3fb8"];
+export function intensityBadge(level, text) {
+  const index = Math.max(0, Math.min(intensityColors.length - 1, level));
+  return node("span", {
+    class: "intensity-badge",
+    style: `background:${intensityColors[index]};color:${index <= 4 ? "#0c171c" : "#fff"}`,
+  }, text);
 }
 export function reviewLabel(e) {
   const status = e?.review?.status || (e?.status === "candidate" ? "pending" : "automatic");
@@ -260,7 +287,7 @@ export async function map(svg, e, stations = [], options = {}) {
       cx: x, cy: y, r: 4 + Math.max(0, Math.min(7, record.magnitude ?? 0)) * 1.5,
       "data-radius": 4 + Math.max(0, Math.min(7, record.magnitude ?? 0)) * 1.5,
       "vector-effect": "non-scaling-stroke",
-      fill: depthColor(record.depth_km, record.depth_status, record.depth_display), "fill-opacity": 0.72,
+      fill: depthColor(record), "fill-opacity": 0.72,
       stroke: record.magnitude >= 5 ? "#ffc857" : "#c6e9e0", "stroke-width": record.magnitude >= 5 ? 2 : 1,
       "stroke-dasharray": record.magnitude === null ? "3 2" : "none",
       class: "record-marker", "data-event-id": record.id,
@@ -277,11 +304,18 @@ export async function map(svg, e, stations = [], options = {}) {
     out.append(marker);
   }
   svg.replaceChildren(out);
-  return { visible, total: (options.events || []).length };
+  return {
+    visible, total: (options.events || []).length,
+    // Location boundary in viewBox units, for callers that limit panning.
+    bounds: [boundaryX, boundaryY, boundaryRight - boundaryX, boundaryBottom - boundaryY],
+  };
 }
-export function depthColor(depth, status, display) {
-  if (status !== "constrained" && display === VERY_SHALLOW) return "#8edbc3";
-  return status !== "constrained" || !Number.isFinite(depth) || depth <= 0
+export function depthColor(record) {
+  const label = depthText(record);
+  if (label === VERY_SHALLOW || isApproximate(label)) return "#8edbc3";
+  if (isUpperBound(label)) return parseFloat(label.slice(2)) <= 30 ? "#8edbc3" : "#ffffff";
+  const depth = record?.depth_km;
+  return label === UNKNOWN_DEPTH || !Number.isFinite(depth) || depth <= 0
     ? "#ffffff"
     : depth < 30 ? "#8edbc3" : depth < 70 ? "#77b9dc" : depth < 150 ? "#b8a9df" : "#edb271";
 }

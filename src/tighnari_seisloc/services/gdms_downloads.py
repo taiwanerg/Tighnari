@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from ..acquisition.gdms_portal import PortalError, NeedsAttention
 from ..acquisition.fdsn import checksum
 from ..acquisition.gdms import event_inventory
+from .filestore import link_or_copy, published_at, verify_image
 from .gdms_alerts import AUTH_ERRORS
 
 LOG = logging.getLogger(__name__)
@@ -21,6 +22,13 @@ INVENTORY_BACKOFF_CAP_S = 900
 WAVEFORM_BACKOFF_CAP_S = 3600
 # Station metadata rarely changes; older cached responses are not trusted.
 INVENTORY_FALLBACK_MAX_AGE_S = 14 * 86400
+# The portal serves one request at a time. A request still unfinished this long after
+# submission is abandoned so that it cannot hold every other event back; a normal export
+# takes minutes. Counted from submission, never from the latest status poll.
+PROCESSING_LIMIT_S = {"inventory": 3600}
+WAVEFORM_PROCESSING_LIMIT_S = 3 * 3600
+# States in which a request owns the portal.
+ACTIVE_STATES = ("submitting", "unknown", "processing", "submitted")
 
 
 class GdmsDownloads:
@@ -43,6 +51,92 @@ class GdmsDownloads:
             if "reject_detail" not in columns:
                 # Private diagnostics only: the refused server reply, URL-redacted.
                 db.execute("ALTER TABLE gdms_downloads ADD COLUMN reject_detail TEXT")
+            if "submitted_at" not in columns:
+                db.execute("ALTER TABLE gdms_downloads ADD COLUMN submitted_at REAL")
+                # Requests in flight before the upgrade: count from creation (conservative).
+                db.execute(
+                    "UPDATE gdms_downloads SET submitted_at=created WHERE state IN "
+                    "('submitting','unknown','processing','submitted','reconciling')"
+                )
+        self.on_timeout = None
+
+    @staticmethod
+    def deadline(job):
+        """When a submitted request stops being worth waiting for."""
+        limit = PROCESSING_LIMIT_S.get(job["kind"], WAVEFORM_PROCESSING_LIMIT_S)
+        return (job["submitted_at"] or job["created"]) + limit
+
+    def release_stale(self, db, now=None):
+        """Free the portal from requests past their deadline or whose event is gone.
+
+        Runs inside the caller's transaction, right before the portal is claimed.
+        Returns the abandoned rows so that the caller can alert about timeouts.
+        """
+        now = time.time() if now is None else now
+        rows = db.execute(
+            "SELECT * FROM gdms_downloads WHERE state IN (%s)" % ",".join("?" * len(ACTIVE_STATES)),
+            ACTIVE_STATES,
+        ).fetchall()
+        has_jobs = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdms_jobs'"
+        ).fetchone()
+        released = []
+        for row in rows:
+            row = dict(row)
+            if row["kind"] != "inventory" and has_jobs:
+                job = db.execute(
+                    "SELECT state FROM gdms_jobs WHERE event_id=?", (row["event_id"],)
+                ).fetchone()
+                if job is not None and job["state"] not in ("pending", "retry"):
+                    db.execute(
+                        "UPDATE gdms_downloads SET state='expired',error='event_job_closed',"
+                        "updated=? WHERE key=?",
+                        (now, row["key"]),
+                    )
+                    released.append(dict(row, state="expired", error="event_job_closed"))
+                    continue
+            if now > self.deadline(row):
+                db.execute(
+                    "UPDATE gdms_downloads SET state='needs_attention',"
+                    "error='external_job_timeout',updated=? WHERE key=?",
+                    (now, row["key"]),
+                )
+                released.append(dict(row, state="needs_attention", error="external_job_timeout"))
+        return released
+
+    def holder(self, now=None):
+        """The request that currently owns the portal, with its age and deadline."""
+        now = time.time() if now is None else now
+        with self.store.connect() as db:
+            row = db.execute(
+                "SELECT * FROM gdms_downloads WHERE state IN (%s) ORDER BY submitted_at LIMIT 1"
+                % ",".join("?" * len(ACTIVE_STATES)),
+                ACTIVE_STATES,
+            ).fetchone()
+        if row is None:
+            return None
+        row = dict(row)
+        since = row["submitted_at"] or row["created"]
+        return dict(
+            event_id=row["event_id"],
+            kind=row["kind"],
+            state=row["state"],
+            external_id=row["external_id"],
+            submitted_at=since,
+            age_s=max(0.0, now - since),
+            deadline=self.deadline(row),
+        )
+
+    def notify_released(self, rows):
+        for row in rows:
+            if row["error"] == "external_job_timeout":
+                LOG.warning(
+                    "GDMS 下載申請逾時未完成，已放棄並釋出佇列：%s %s",
+                    row["kind"],
+                    row["external_id"] or "未取得編號",
+                )
+                if self.on_timeout is not None:
+                    self.on_timeout(row)
 
     @property
     def inventory_cache(self):
@@ -209,7 +303,12 @@ class GdmsDownloads:
                 if external.get("error_message"):
                     self.update(key, state="needs_attention", error="external_job_failed")
                     raise PortalError("external_job_failed")
-                self.report_progress(self.row(key), "waiting_portal")
+                current = self.row(key)
+                if time.time() > self.deadline(current):
+                    self.update(key, state="needs_attention", error="external_job_timeout")
+                    self.notify_released([dict(current, error="external_job_timeout")])
+                    raise PortalError("external_job_timeout")
+                self.report_progress(current, "waiting_portal")
                 return None
             if len(links) != 1:
                 raise PortalError("download_links_ambiguous")
@@ -232,7 +331,8 @@ class GdmsDownloads:
         if job["state"] in ("submitting", "unknown", "processing", "submitted", "download_retry"):
             self.report_progress(job, "waiting_portal")
             # Accepted POST may take time to appear. Never silently issue another.
-            if time.time() - job["updated"] > 600:
+            # Counted from submission: status polls must not keep restarting the clock.
+            if time.time() - min(job["updated"], job["submitted_at"] or job["updated"]) > 600:
                 # Keep reconciling this label, but let other events use the portal.
                 # Never resubmit a POST whose outcome is still unknown.
                 self.update(
@@ -250,21 +350,27 @@ class GdmsDownloads:
         # One outstanding server job at a time, across event IDs and channel families.
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            released = self.release_stale(db)
             busy = db.execute(
-                "SELECT 1 FROM gdms_downloads WHERE key!=? AND state IN ('submitting','unknown','processing','submitted') LIMIT 1",
-                (key,),
+                "SELECT 1 FROM gdms_downloads WHERE key!=? AND state IN (%s) LIMIT 1"
+                % ",".join("?" * len(ACTIVE_STATES)),
+                (key, *ACTIVE_STATES),
             ).fetchone()
-            if busy:
-                # Leave this event queued while a different event owns the portal.
-                self.report_progress(job, "waiting_turn")
-                return None
-            claimed = db.execute(
-                """UPDATE gdms_downloads SET state='submitting',retry_at=?,updated=?
-                WHERE key=? AND state='new'""",
-                (time.time() + 60, time.time(), key),
-            ).rowcount
-            if not claimed:
-                return None
+            claimed = 0
+            if not busy:
+                now = time.time()
+                claimed = db.execute(
+                    """UPDATE gdms_downloads SET state='submitting',retry_at=?,updated=?,
+                    submitted_at=? WHERE key=? AND state='new'""",
+                    (now + 60, now, now, key),
+                ).rowcount
+        self.notify_released(released)
+        if busy:
+            # Leave this event queued while a different event owns the portal.
+            self.report_progress(job, "waiting_turn")
+            return None
+        if not claimed:
+            return None
         label, end = job["label"], job["end"]
         if job["kind"] == "inventory" and job["rejections"]:
             # After a refusal, retry with a fresh label and alternate the date
@@ -381,28 +487,19 @@ class GdmsDownloads:
                 acquired.update(r.id.split(".")[1] for r in extra if not r.clipped)
         if not records:
             raise PortalError("no_calibrated_gdms_stations")
-        import shutil
-
         inbox = self.directory / "inbox" / eid
         inbox.mkdir(parents=True, exist_ok=True)
         entries = []
-        inventory_name = "inventory-" + checksum(inventory)[:20] + ".xml"
-
-        def publish(source, destination):
-            temporary = destination.with_suffix(
-                destination.suffix + "." + uuid.uuid4().hex + ".part"
-            )
-            try:
-                shutil.copyfile(source, temporary)
-                temporary.replace(destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-
+        digest = checksum(inventory)
+        inventory_name = "inventory-" + digest[:20] + ".xml"
+        # Hard links: the handoff reads the same bytes without another copy.
         for source in files:
             name = source.name
-            publish(source, inbox / name)
+            link_or_copy(source, inbox / name)
             entries.append(dict(waveform=name, inventory=inventory_name))
-        publish(inventory, inbox / inventory_name)
+        link_or_copy(
+            self.shared_inventory(inventory, inventory_name, digest), inbox / inventory_name
+        )
         temporary = inbox / ("manifest-" + uuid.uuid4().hex + ".tmp")
         try:
             temporary.write_text(json.dumps(dict(files=entries), allow_nan=False), encoding="utf-8")
@@ -411,18 +508,32 @@ class GdmsDownloads:
             temporary.unlink(missing_ok=True)
         return True
 
+    def shared_inventory(self, inventory, name, digest):
+        """An identical StationXML already published for another event, else ``inventory``.
+
+        Every event otherwise keeps its own copy of the same ~140 MB file.
+        """
+        inbox = self.directory / "inbox"
+        try:
+            size = Path(inventory).stat().st_size
+            for candidate in inbox.glob("*/" + name):
+                if (
+                    not candidate.is_symlink()
+                    and candidate.is_file()
+                    and candidate.stat().st_size == size
+                    and checksum(candidate) == digest
+                ):
+                    return candidate
+        except OSError:
+            pass
+        return inventory
+
     def remember_inventory(self, path):
         """Keep the newest validated StationXML outside per-event cleanup."""
-        temporary = self.inventory_cache.with_suffix(".xml." + uuid.uuid4().hex + ".part")
         try:
-            import shutil
-
-            shutil.copyfile(path, temporary)
-            temporary.replace(self.inventory_cache)
+            link_or_copy(path, self.inventory_cache)
         except OSError:
             LOG.warning("無法更新 GDMS 儀器響應快取")
-        finally:
-            temporary.unlink(missing_ok=True)
 
     def fallback_inventory(self, start, end, *, now=None):
         """Return recent validated StationXML that covers this event, if any."""
@@ -440,7 +551,7 @@ class GdmsDownloads:
             copies = []
             for path in inbox.glob("*/inventory-*.xml"):
                 try:
-                    copies.append((path.stat().st_mtime, path))
+                    copies.append((published_at(path), path))
                 except OSError:
                     continue
             candidates.extend(path for _, path in sorted(copies, reverse=True)[:5])
@@ -452,7 +563,7 @@ class GdmsDownloads:
                     path.is_symlink()
                     or not path.is_file()
                     or not path.resolve().is_relative_to(base)
-                    or now - path.stat().st_mtime > INVENTORY_FALLBACK_MAX_AGE_S
+                    or now - published_at(path) > INVENTORY_FALLBACK_MAX_AGE_S
                 ):
                     continue
                 self.validate(path, probe)
@@ -496,8 +607,6 @@ class GdmsDownloads:
         Research PoCs have no matching archived live events and are not eligible.
         Scientific diagnostics, queue records and SHA-256 provenance are retained.
         """
-        from PIL import Image
-
         now = time.time() if now is None else now
         cutoff = now - max(86400, minimum_age_s)
         result = dict(removed_files=0, removed_bytes=0, purged_jobs=0, errors=0)
@@ -518,15 +627,14 @@ class GdmsDownloads:
                 reports = (self.root / "runtime/reports").resolve()
                 if (
                     not isinstance(archive, dict)
-                    or archive.get("format") != "png"
+                    or archive.get("format") not in ("png", "webp")
                     or event.get("waveform_file")
                     or not image.is_file()
                     or not image.resolve().is_relative_to(reports)
                 ):
                     continue
                 try:
-                    with Image.open(image) as rendered:
-                        rendered.verify()
+                    verify_image(image)
                 except (OSError, ValueError):
                     result["errors"] += 1
                     continue

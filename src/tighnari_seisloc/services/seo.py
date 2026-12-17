@@ -46,7 +46,7 @@ def sitemap_document(base, paths, *, index=False):
     )
 
 
-def page_response(template, base, path, description, *, title=None, summary=None):
+def page_response(template, base, path, description, *, title=None, summary=None, head=""):
     html = template.read_text(encoding="utf-8")
     if title:
         start = html.index("<title>")
@@ -56,6 +56,7 @@ def page_response(template, base, path, description, *, title=None, summary=None
         f'<meta name="description" content="{escape(description, quote=True)}" />\n'
         '<meta name="robots" content="index, follow" />\n'
         f'<link rel="canonical" href="{escape(base + path, quote=True)}" />\n'
+        + head
     )
     html = html.replace("</head>", metadata + "</head>", 1)
     if summary:

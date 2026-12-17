@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import sys
 
+from ..acquisition import earthscope_auth
 from ..acquisition.fdsn import save_json
-from ..config import Settings
+from ..config import Settings, load_settings
 from ..processing import exclusions
 from .adaptive_cmt import AdaptiveCMT
 
@@ -14,6 +15,8 @@ def main():
     request = json.load(sys.stdin)
     # The isolated environment does not read .env: the parent passes its rules.
     exclusions.configure(request.get("excluded_channels", ""))
+    # Read from .env in the project root (the worker's cwd), never from the request file.
+    earthscope_auth.configure(load_settings(Path.cwd()).get("EARTHSCOPE_REFRESH_TOKEN"))
     root = Path.cwd()
     settings = Settings(
         root,

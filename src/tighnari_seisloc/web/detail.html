@@ -4,7 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>事件詳細資訊 · Tighnari</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v1" />
+    <link rel="stylesheet" href="/static/style.css?v=20261215-section" />
+    <!-- Fetch detail.js's imports in parallel with it; keep versions equal to its imports. -->
+    <link rel="modulepreload" href="/static/detail.js?v=20261216-depth-bound" />
+    <link rel="modulepreload" href="/static/common.js?v=20261216-depth-bound" />
+    <link rel="modulepreload" href="/static/section.js?v=20261216-reset" />
+    <link rel="modulepreload" href="/static/mechanisms.js?v=20261216-depth-bound" />
   </head>
   <body>
     <header>
@@ -27,12 +32,21 @@
         自動定位，未經人工覆核。品質等級不是機率。
       </div>
       <div class="notice" id="review-notice" hidden></div>
-      <div class="detail-layout">
+      <nav class="detail-tabs" role="tablist" aria-label="事件資料分頁">
+        <button type="button" role="tab" id="tab-location" data-tab="location" aria-controls="panel-location">定位</button
+        ><button type="button" role="tab" id="tab-intensity" data-tab="intensity" aria-controls="panel-intensity" hidden>P-Alert 震度</button
+        ><button type="button" role="tab" id="tab-mechanism" data-tab="mechanism" aria-controls="panel-mechanism" hidden>震源機制</button
+        ><button type="button" role="tab" id="tab-waveforms" data-tab="waveforms" aria-controls="panel-waveforms">事件波形</button
+        ><button type="button" role="tab" id="tab-stations" data-tab="stations" aria-controls="panel-stations">規模與測站</button
+        ><button type="button" role="tab" id="tab-phases" data-tab="phases" aria-controls="panel-phases">到時與修訂</button>
+      </nav>
+      <div class="tab-panel detail-layout" id="panel-location" data-panel="location" role="tabpanel" aria-labelledby="tab-location">
         <section class="panel detail-map">
           <label class="map-view-control">定位圖顯示
         <select id="map-view" aria-label="定位圖顯示方式">
           <option value="overview" selected>大地圖</option>
           <option value="closeup">震央附近</option>
+          <option value="social">簡易圖（社群）</option>
         </select>
       </label>
       <svg id="summary-map" role="img" aria-label="摘要震央位置" hidden></svg>
@@ -49,6 +63,55 @@
           ></canvas>
           <p id="depth-note" class="muted"></p>
         </section>
+      </div>
+      <div class="tab-panel" id="panel-intensity" data-panel="intensity" role="tabpanel" aria-labelledby="tab-intensity" hidden>
+        <section class="panel detail-section" id="intensity-section" hidden>
+          <div class="panel-head">
+            <h2>中研院 P-Alert 測站震度</h2>
+            <span class="intensity-actions">
+              <select id="intensity-view" aria-label="震度圖顯示方式">
+                <option value="overview" selected>大地圖</option>
+                <option value="closeup">震央附近</option>
+                <option value="social">簡易圖（社群）</option>
+              </select>
+              <a id="download-intensity" class="quiet">下載震度圖</a>
+            </span>
+          </div>
+          <p class="wave-note" id="intensity-note"></p>
+          <p class="notice intensity-sequence" id="intensity-sequence" hidden></p>
+          <div class="intensity-layout">
+            <img id="intensity-report" class="report-image" alt="中研院 P-Alert 測站震度圖" loading="lazy" />
+            <div class="intensity-side">
+              <dl id="intensity-summary" class="intensity-summary"></dl>
+            </div>
+          </div>
+        </section>
+        <section class="panel detail-section" id="intensity-county-section" hidden>
+          <div class="panel-head">
+            <h2>各縣市最大震度</h2>
+            <span class="muted">依北、中、南、東及外島排序</span>
+          </div>
+          <div class="table-scroll"><table>
+            <thead><tr><th>縣市</th><th>震度</th><th>PGA gal</th><th>測站</th><th>鄉鎮</th></tr></thead>
+            <tbody id="intensity-county-rows"></tbody>
+          </table></div>
+        </section>
+        <section class="panel detail-section" id="intensity-station-section" hidden>
+          <div class="panel-head">
+            <h2>測站記錄</h2>
+            <div class="controls">
+              <label><input id="intensity-show-quiet" type="checkbox" />列出未達 1 級測站</label
+              ><a id="download-intensity-json" class="quiet">下載震度 JSON</a>
+            </div>
+          </div>
+          <p class="wave-note">每站取事件時窗（P 波前 5 秒至 S 波後）內的最大 PGA；需高於事件前背景並有 20 km 內鄰站同時達 1 級（測站密集處需兩站）才列為有感。安裝樓層高於 1 樓時讀值可能放大。</p>
+          <div class="table-scroll"><table class="intensity-table">
+            <thead><tr><th>震度</th><th>PGA gal</th><th>測站</th><th>名稱</th><th>縣市鄉鎮</th><th>震央距 km</th><th>最大值時間 UTC+8</th><th>事件前背景 gal</th><th>樓層</th><th>結果</th></tr></thead>
+            <tbody id="intensity-station-rows"></tbody>
+          </table></div>
+        </section>
+      </div>
+      <div class="tab-panel mechanism-layout" id="panel-mechanism" data-panel="mechanism" role="tabpanel" aria-labelledby="tab-mechanism" hidden>
         <section class="panel detail-mechanism" id="mechanism-section" hidden>
           <div class="panel-head"><h2>機制解計算</h2><span class="muted" id="first-motion-role"></span></div>
           <p id="mechanism-note" class="wave-note"></p>
@@ -74,12 +137,28 @@
             <div id="research-jobs" class="research-jobs"></div>
           </div>
         </section>
+      <section class="panel detail-section detail-regional" id="regional-cmt-section" hidden>
+        <div class="panel-head"><h2>臺灣區域 CMT（實驗）</h2><span class="muted" id="regional-cmt-role"></span></div>
+        <p id="regional-cmt-note" class="wave-note"></p>
+        <details id="regional-cmt-comparison" hidden>
+          <summary id="regional-cmt-comparison-label">比較候選機制</summary>
+          <div id="regional-cmt-candidates" class="cmt-candidates"></div>
+        </details>
+        <div id="regional-cmt-solution" hidden>
+          <img id="regional-cmt-ball" width="180" height="180" alt="區域矩張量海灘球，北方朝上" loading="lazy">
+          <p id="regional-cmt-source" class="wave-note"></p>
+          <p id="regional-cmt-planes" class="wave-note"></p>
+          <details>
+            <summary>逐站波形擬合</summary>
+            <div class="table-scroll"><table>
+              <thead><tr><th>測站</th><th>距離 km</th><th>訊噪比</th><th>留一站預測 VR %</th></tr></thead>
+              <tbody id="regional-cmt-stations"></tbody>
+            </table></div>
+          </details>
+        </div>
+      </section>
       </div>
-      <nav class="detail-tabs">
-        <a href="#revisions">定位修訂</a><a href="#waveforms">事件波形</a
-        ><a href="#magnitudes">單站規模</a><a href="#support-section">輔助測站</a
-        ><a href="#phases">P/S 到時與殘差</a>
-      </nav>
+      <div class="tab-panel" id="panel-phases" data-panel="phases" role="tabpanel" aria-labelledby="tab-phases" hidden>
       <section class="panel detail-section" id="revisions">
         <div class="panel-head">
           <h2>定位修訂歷程</h2>
@@ -104,11 +183,37 @@
           </table>
         </div>
       </section>
+      <section class="panel detail-section" id="phases">
+        <div class="panel-head">
+          <h2>P/S 到時與殘差</h2>
+          <span class="muted">採用與拒收分開標示</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>測站</th>
+                <th>相位</th>
+                <th>觀測時間 UTC+8</th>
+                <th>殘差 s</th>
+                <th>挑波分數</th>
+                <th>採用</th>
+              </tr>
+            </thead>
+            <tbody id="phase-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      </div>
+      <div class="tab-panel" id="panel-waveforms" data-panel="waveforms" role="tabpanel" aria-labelledby="tab-waveforms" hidden>
       <section class="panel detail-section" id="waveforms">
         <div class="panel-head">
           <h2>事件垂直波形</h2>
           <div class="controls">
-            <select id="window" aria-label="事件波形窗">
+            <span class="wave-layout" role="group" aria-label="波形版面"
+              ><button type="button" id="layout-rows" aria-pressed="true">逐站</button
+              ><button type="button" id="layout-section" aria-pressed="false">震央距剖面</button></span
+            ><select id="window" aria-label="事件波形窗">
               <option value="60">1 分鐘</option>
               <option value="120" selected>2 分鐘</option>
               <option value="300">5 分鐘</option>
@@ -119,12 +224,14 @@
           </div>
         </div>
         <p class="wave-note">
-          逐站自動增益 · 速度 µm/s · 實線 P/S 為定位採用 · 虛線 P?/S? 與觸發為候選
+          <span id="wave-legend">逐站自動增益 · 速度 µm/s · 實線 P/S 為定位採用 · 虛線 P?/S? 與觸發為候選</span>
           <label><input id="show-candidates" type="checkbox" />顯示未採用候選</label>
         </p>
         <div id="detail-waves" class="detail-wave-list"></div>
         <div id="wave-time" class="wave-time"></div>
       </section>
+      </div>
+      <div class="tab-panel" id="panel-stations" data-panel="stations" role="tabpanel" aria-labelledby="tab-stations" hidden>
       <section class="panel detail-section" id="magnitudes">
         <div class="panel-head">
           <h2>單站規模與拒收原因</h2>
@@ -154,51 +261,11 @@
           <tbody id="support-rows"></tbody>
         </table></div>
       </section>
-      <section class="panel detail-section" id="regional-cmt-section" hidden>
-        <div class="panel-head"><h2>臺灣區域 CMT（實驗）</h2><span class="muted" id="regional-cmt-role"></span></div>
-        <p id="regional-cmt-note" class="wave-note"></p>
-        <details id="regional-cmt-comparison" hidden>
-          <summary id="regional-cmt-comparison-label">比較候選機制</summary>
-          <div id="regional-cmt-candidates" class="cmt-candidates"></div>
-        </details>
-        <div id="regional-cmt-solution" hidden>
-          <img id="regional-cmt-ball" width="180" height="180" alt="區域矩張量海灘球，北方朝上" loading="lazy">
-          <p id="regional-cmt-source" class="wave-note"></p>
-          <p id="regional-cmt-planes" class="wave-note"></p>
-          <details>
-            <summary>逐站波形擬合</summary>
-            <div class="table-scroll"><table>
-              <thead><tr><th>測站</th><th>距離 km</th><th>訊噪比</th><th>留一站預測 VR %</th></tr></thead>
-              <tbody id="regional-cmt-stations"></tbody>
-            </table></div>
-          </details>
-        </div>
-      </section>
-      <section class="panel detail-section" id="phases">
-        <div class="panel-head">
-          <h2>P/S 到時與殘差</h2>
-          <span class="muted">採用與拒收分開標示</span>
-        </div>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>測站</th>
-                <th>相位</th>
-                <th>觀測時間 UTC+8</th>
-                <th>殘差 s</th>
-                <th>挑波分數</th>
-                <th>採用</th>
-              </tr>
-            </thead>
-            <tbody id="phase-rows"></tbody>
-          </table>
-        </div>
-      </section>
+      </div>
     </main>
     <footer class="page-footer">
       <span>僅供參考，地震資料應以中央氣象署為準。本研究使用氣象署地震及地球物理資料管理系統的觀測資料，資料公開網址為https://gdms.cwa.gov.tw。</span>
     </footer>
-    <script type="module" src="/static/detail.js?v=20261127-cap-band-v1"></script>
+    <script type="module" src="/static/detail.js?v=20261216-depth-bound"></script>
   </body>
 </html>

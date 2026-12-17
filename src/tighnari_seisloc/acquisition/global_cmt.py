@@ -15,6 +15,7 @@ from pyproj import Geod
 from ..processing.cmt import bandpass, invert, kagan
 from ..processing.cmt_research import horizontal_solution
 from ..processing.exclusions import filter_stream
+from .earthscope_auth import authorize
 
 BAND = (0.002, 0.008)
 LONG_BAND = (0.0015, 0.005)
@@ -55,7 +56,7 @@ def inventory(event, client, output, *, refresh=False):
 
 
 def download(event, output, *, reuse_inventory=False):
-    client = Client(SERVER, timeout=26)
+    client = authorize(Client(SERVER, timeout=26))
     origin = UTCDateTime(event["origin"])
     start, end = origin + TIMES[0] - 10, origin + TIMES[-1] + 10
     inv = inventory(event, client, output, refresh=not reuse_inventory)

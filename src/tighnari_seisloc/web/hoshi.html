@@ -5,17 +5,17 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="robots" content="noindex,nofollow" />
   <title>Hoshi 管理後台 · Tighnari SeisLOC</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261127-about-v1" />
-  <link rel="stylesheet" href="/static/hoshi.css?v=3" />
-  <script type="module" src="/static/hoshi.js?v=20261127-cap-band-v1"></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261127-about-v2" />
+  <link rel="stylesheet" href="/static/hoshi.css?v=7" />
+  <script type="module" src="/static/hoshi.js?v=20261216-depth-bound"></script>
 </head>
 <body>
-<header><a class="brand" href="/">Tighnari SeisLOC</a><span>Hoshi 管理後台</span><a class="quiet" href="/">返回觀測站</a><button id="logout" hidden>登出</button></header>
+<header><a class="brand" href="/">Tighnari SeisLOC</a><span>Hoshi 管理後台</span><a class="quiet" href="/">返回觀測站</a><span id="account" class="muted" hidden></span><button id="logout" hidden>登出</button></header>
 <main class="hoshi-main">
   <div id="message" class="notice" role="status" aria-live="polite" hidden></div>
   <section id="login-panel" class="panel hoshi-login">
     <span class="eyebrow">HOSHI / ADMINISTRATION</span><h1>管理員登入</h1>
-    <p class="muted">使用現有 GDMS 帳號密碼登入。不提供帳號註冊。</p>
+    <p class="muted">使用 Hoshi 管理員帳號登入。不提供帳號註冊。</p>
     <form id="login-form">
       <label>帳號<input id="username" name="username" autocomplete="username" maxlength="256" required /></label>
       <label>密碼<input id="password" name="password" type="password" autocomplete="current-password" maxlength="512" required /></label>
@@ -23,34 +23,110 @@
     </form>
   </section>
   <section id="workspace" hidden>
-    <div class="hoshi-heading"><div><h1>事件管理</h1></div><button id="refresh">重新整理</button></div>
-    <form id="filters" class="panel hoshi-filters"><label>搜尋地區或事件 ID<input id="search" type="search" maxlength="256" placeholder="例如：臺南、事件 ID" /></label><label>篩選<select id="filter"><option value="all">全部事件</option><option value="pending">待確認</option><option value="automatic">自動（無標記）</option><option value="confirmed">已人工確認</option><option value="error">錯誤事件</option><option value="deleted">已刪除</option></select></label><button type="submit">查詢</button></form>
-    <div class="hoshi-layout">
-      <section class="panel hoshi-list"><div class="panel-head"><h2>事件列表</h2><span id="total" class="muted"></span></div><div id="events" aria-live="polite"></div><div class="hoshi-pager"><button id="prev">上一頁</button><span id="page"></span><button id="next">下一頁</button></div></section>
-      <section class="panel hoshi-editor"><div id="empty-selection" class="muted">選取左側事件，查看資料及操作紀錄。</div>
+    <nav class="hoshi-tabs" role="tablist" aria-label="後台功能">
+      <button role="tab" id="tab-events" aria-controls="view-events" aria-selected="true">事件</button>
+      <button role="tab" id="tab-stations" aria-controls="view-stations" aria-selected="false">測站</button>
+      <button role="tab" id="tab-logins" aria-controls="view-logins" aria-selected="false">登入紀錄</button>
+      <button id="refresh" class="hoshi-refresh" type="button">重新整理</button>
+    </nav>
+
+    <section id="view-events" role="tabpanel" aria-labelledby="tab-events" class="hoshi-layout">
+      <section class="panel hoshi-list">
+        <form id="filters" class="hoshi-filters">
+          <input id="search" type="search" maxlength="256" placeholder="搜尋地區或事件 ID" aria-label="搜尋地區或事件 ID" />
+          <select id="filter" aria-label="篩選"><option value="all">全部</option><option value="pending">待確認</option><option value="automatic">自動</option><option value="confirmed">已確認</option><option value="error">錯誤</option><option value="deleted">已刪除</option></select>
+          <button type="submit">查詢</button>
+        </form>
+        <div class="hoshi-list-head"><span id="total" class="muted"></span><span class="hoshi-pager"><button id="prev" type="button" aria-label="上一頁">‹</button><span id="page" class="muted"></span><button id="next" type="button" aria-label="下一頁">›</button></span></div>
+        <div id="events" class="hoshi-scroll" aria-live="polite"></div>
+      </section>
+
+      <section class="panel hoshi-editor">
+        <div id="empty-selection" class="muted">選取左側事件，查看資料及操作紀錄。</div>
         <div id="editor" hidden>
-          <div class="panel-head"><h2 id="event-title"></h2><a id="public-link" target="_blank" rel="noopener">公開頁 ↗</a></div>
-          <p id="event-info" class="muted"></p><p id="deleted-notice" class="notice" hidden>此事件已刪除並從公開頁隱藏，資料與紀錄仍保留。</p>
-          <form id="edit-form">
-            <label>確認狀態<select id="review-status"><option value="pending">待確認</option><option value="automatic">自動（公開頁無標記）</option><option value="confirmed">已人工確認</option></select></label>
-            <label class="checkbox-line"><input id="manual-ml" type="checkbox" /> 手動修訂 ML</label>
-            <label>規模 ML<input id="ml" type="number" min="-3" max="10" step="0.01" disabled /><span class="muted">取消勾選可恢復最新自動規模。</span></label>
-            <label>公開註解<textarea id="comment" maxlength="5000" rows="4" placeholder="人工判讀依據或補充說明"></textarea></label>
-            <label class="checkbox-line"><input id="error-event" type="checkbox" /> 標記為錯誤事件</label><p class="muted">錯誤事件不列入公開列表；直接連結仍顯示錯誤標記。</p>
-            <label>操作原因（僅後台）<input id="reason" maxlength="1000" placeholder="請填寫本次修改原因" required /></label>
+          <div class="hoshi-editor-head">
+            <div><h2 id="event-title"></h2><p id="event-info" class="muted"></p></div>
+            <a id="public-link" target="_blank" rel="noopener">公開頁 ↗</a>
+          </div>
+          <p id="deleted-notice" class="notice" hidden>此事件已刪除並從公開頁隱藏，資料與紀錄仍保留。</p>
+          <nav class="hoshi-subtabs" role="tablist" aria-label="事件管理">
+            <button role="tab" data-pane="pane-review" aria-selected="true">審核</button>
+            <button role="tab" data-pane="pane-mechanism" aria-selected="false" id="subtab-mechanism">機制</button>
+            <button role="tab" data-pane="pane-palert" aria-selected="false" id="subtab-palert">P-Alert</button>
+            <button role="tab" data-pane="pane-audit" aria-selected="false" id="subtab-audit">紀錄</button>
+          </nav>
+
+          <form id="edit-form" class="hoshi-pane" data-pane-id="pane-review">
+            <div class="hoshi-grid">
+              <label>確認狀態<select id="review-status"><option value="pending">待確認</option><option value="automatic">自動（公開頁無標記）</option><option value="confirmed">已人工確認</option></select></label>
+              <label>規模 ML <span class="checkbox-inline"><input id="manual-ml" type="checkbox" /> 手動修訂</span><input id="ml" type="number" min="-3" max="10" step="0.01" disabled title="取消勾選可恢復最新自動規模" /></label>
+            </div>
+            <label>公開註解<textarea id="comment" maxlength="5000" rows="3" placeholder="人工判讀依據或補充說明"></textarea></label>
+            <div class="hoshi-checks">
+              <label class="checkbox-line" title="錯誤事件不列入公開列表；直接連結仍顯示錯誤標記。"><input id="error-event" type="checkbox" /> 標記為錯誤事件</label>
+              <label class="checkbox-line" title="人工標記過的事件預設永久保留完整資料；勾選後仍依一般規則，逾 30 天只留摘要（ML ≥ 5 除外）。"><input id="expire-details" type="checkbox" /> 30 天後不保留詳細</label>
+            </div>
+            <label>操作原因（選填，僅後台）<input id="reason" maxlength="1000" placeholder="可留空" /></label>
             <div class="hoshi-actions"><button id="save" type="submit">儲存變更</button><button id="delete" class="danger" type="button">刪除事件</button><button id="restore" type="button" hidden>還原事件</button></div>
           </form>
-          <section id="mechanism-research" hidden aria-labelledby="mechanism-research-title">
-            <h3 id="mechanism-research-title">自動機制試算</h3>
-            <p id="mechanism-research-state" class="muted" role="status"></p>
+
+          <section id="mechanism-research" class="hoshi-pane" data-pane-id="pane-mechanism" hidden aria-label="自動機制試算">
+            <p id="mechanism-research-state" class="muted" role="status">此事件沒有機制試算。</p>
             <div id="mechanism-research-candidates"></div>
           </section>
-          <h3>操作紀錄</h3><div id="audit"></div>
+
+          <section id="palert-section" class="hoshi-pane" data-pane-id="pane-palert" hidden aria-label="P-Alert 採用測站">
+            <p id="palert-state" class="muted" role="status">此事件沒有 P-Alert 震度紀錄。</p>
+            <div id="palert-body" hidden>
+              <div class="hoshi-palert-controls">
+                <input id="palert-reason" maxlength="1000" placeholder="不採用原因（選填，例如：測站故障）" aria-label="不採用原因" />
+                <label class="checkbox-line"><input id="palert-show-quiet" type="checkbox" /> 顯示未計入的測站</label>
+                <select id="palert-view" aria-label="預覽"><option value="overview">預覽：全臺</option><option value="closeup">預覽：震央近照</option><option value="social">預覽：社群卡片</option></select>
+              </div>
+              <div class="hoshi-palert-split">
+                <div class="hoshi-table-wrap hoshi-scroll"><table class="hoshi-table hoshi-palert-table"><thead><tr><th>震度</th><th>PGA</th><th>代碼</th><th>名稱</th><th>地點</th><th>距離</th><th>狀態</th><th></th></tr></thead><tbody id="palert-rows"></tbody></table></div>
+                <div class="hoshi-palert-preview"><img id="palert-image" alt="依目前採用測站繪製的 P-Alert 震度圖" loading="lazy" /><p id="palert-image-empty" class="muted" hidden>有感測站不足，公開頁目前不顯示 P-Alert 震度。</p></div>
+              </div>
+              <p class="muted small">不採用的測站會從公開列表、縣市統計、最大震度及震度圖移除；自動重算後仍保留。</p>
+            </div>
+          </section>
+
+          <section class="hoshi-pane" data-pane-id="pane-audit" hidden aria-label="操作紀錄"><div id="audit"></div></section>
         </div>
       </section>
-    </div>
+    </section>
+
+    <section id="view-stations" role="tabpanel" aria-labelledby="tab-stations" hidden>
+      <div class="hoshi-station-top">
+        <section class="panel">
+          <h2>停用規則</h2>
+          <p class="muted small">停用的測站不參與挑相、定位、規模、極性與機制計算，對之後的計算立即生效（已發布的事件不會自動重算）。格式 <code>NET.STA.LOC.CHA</code>，可用 <code>*</code>、<code>?</code>；兩碼頻道（如 <code>TW.KNM.10.EH</code>）停用整台儀器，指定 N/E 分量只停用該分量。</p>
+          <form id="rule-form" class="hoshi-rule-form">
+            <input id="rule-input" maxlength="64" placeholder="例如 TW.KNM.10.EH" aria-label="停用規則" required />
+            <input id="rule-reason" maxlength="1000" placeholder="原因（選填，僅後台）" aria-label="停用原因" />
+            <button type="submit" class="danger">停用</button>
+          </form>
+          <div id="rules"></div>
+        </section>
+        <details class="panel hoshi-history"><summary>規則異動紀錄</summary><div id="rule-history"></div></details>
+      </div>
+      <section class="panel">
+        <div class="hoshi-station-head">
+          <h2>測站</h2>
+          <input id="station-search" type="search" placeholder="篩選代碼或來源" aria-label="篩選測站" />
+          <label class="checkbox-line"><input id="station-problems" type="checkbox" /> 只看可疑</label>
+          <span id="station-summary" class="muted"></span>
+        </div>
+        <div class="hoshi-table-wrap hoshi-scroll hoshi-station-scroll"><table class="hoshi-table"><thead><tr><th>狀態</th><th>代碼</th><th>來源</th><th title="最近事件中出現的次數">事件</th><th title="有 P 挑相的事件數">挑到 P</th><th title="定位採用／剔除的相位數">採用／剔除</th><th title="採用相位的殘差絕對值中位數">|殘差| 中位</th><th>SNR 中位</th><th></th></tr></thead><tbody id="station-rows"></tbody></table></div>
+      </section>
+    </section>
+
+    <section id="view-logins" role="tabpanel" aria-labelledby="tab-logins" class="panel" hidden>
+      <p class="muted small">最近 50 筆登入、失敗與登出；保留 90 天。成功登入與登出會記錄帳號名稱；失敗時不記錄輸入的帳號或密碼。</p>
+      <div id="logins"></div>
+    </section>
   </section>
 </main>
-<dialog id="confirm-dialog" aria-labelledby="confirm-title"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-event" class="muted"></p><p id="confirm-text"></p><label>操作原因<input id="confirm-reason" maxlength="1000" required /></label><div class="hoshi-actions"><button value="cancel" formnovalidate>取消</button><button id="confirm-action" value="confirm">確認</button></div></form></dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-event" class="muted"></p><p id="confirm-text"></p><label>操作原因（選填）<input id="confirm-reason" maxlength="1000" /></label><div class="hoshi-actions"><button value="cancel" formnovalidate>取消</button><button id="confirm-action" value="confirm">確認</button></div></form></dialog>
 </body>
 </html>

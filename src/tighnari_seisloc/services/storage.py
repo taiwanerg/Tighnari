@@ -15,9 +15,11 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .filestore import REPORT_IMAGE_SUFFIX, WEBP_OPTIONS, published_at, verify_image
 from .records import compact_event, preferred_magnitude
 from .reporting import font, local_time
 from .review import review_of
+from .record_section import BAND_HZ, bandpassed, section_frame, section_image
 from .waveforms import envelope, load_records
 
 LOG = logging.getLogger(__name__)
@@ -77,14 +79,7 @@ def render_archive(records, event, target, limit=8):
         raise ValueError("No finite waveform samples to archive")
     start = min(r.start for r in traces)
     end = max(r.end for r in traces)
-    picks = [
-        dict(
-            p, id=p.get("source_id") or p["id"], time=p.get("observed", p.get("time")), adopted=True
-        )
-        for p in event.get("residuals", [])
-        if p.get("used") and p.get("observed", p.get("time")) is not None
-    ]
-    frame = envelope(traces, selected, end - start, end, 1200, picks)
+    frame = envelope(traces, selected, end - start, end, 1200, _adopted_picks(event))
     rows = {r["id"]: r for r in frame["rows"]}
     selected = [sid for sid in selected if sid in rows]
     if not selected:
@@ -139,25 +134,69 @@ def render_archive(records, event, target, limit=8):
         font=font(17),
         fill="#b3bec7",
     )
-    target = Path(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as handle:
-        temporary = Path(handle.name)
-    try:
-        image.save(temporary, format="PNG", optimize=True)
-        with Image.open(temporary) as check:
-            check.verify()
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
     return dict(
         version=ARCHIVE_VERSION,
-        format="png",
+        format=_save_image(image, target),
         start=start,
         end=end,
         stations=selected,
         selection="adopted-arrivals/residual/score/finite-coverage",
         archived_at=time.time(),
+    )
+
+
+def _save_image(image, target):
+    """Write via a verified temporary file so a crash never leaves a broken image."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+    webp = target.suffix.lower() == ".webp"
+    try:
+        if webp:
+            image.save(temporary, **WEBP_OPTIONS)
+        else:
+            image.save(temporary, format="PNG", optimize=True)
+        verify_image(temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return "webp" if webp else "png"
+
+
+def _adopted_picks(event):
+    return [
+        dict(
+            p, id=p.get("source_id") or p["id"], time=p.get("observed", p.get("time")), adopted=True
+        )
+        for p in event.get("residuals", [])
+        if p.get("used") and p.get("observed", p.get("time")) is not None
+    ]
+
+
+def render_section_archive(records, event, target, before_s=20.0, after_s=100.0):
+    """Record section of the same window the detail page opens with (origin -20 s to +100 s)."""
+    if not records:
+        raise ValueError("No waveform records for a record section")
+    origin = event["origin"]
+    end = min(max(r.end for r in records), origin + after_s)
+    seconds = end - (origin - before_s)
+    if seconds <= 0:
+        raise ValueError("Waveforms end before the record section window")
+    filtered = bandpassed(records, BAND_HZ, start=end - seconds, end=end)
+    frame = section_frame(
+        envelope(filtered, None, seconds, end, 1200, _adopted_picks(event)), event
+    )
+    image, drawn = section_image(frame, event)
+    return dict(
+        version=ARCHIVE_VERSION,
+        format=_save_image(image, target),
+        start=frame["start"],
+        end=frame["end"],
+        stations=drawn,
+        band_hz=list(BAND_HZ),
+        curve_model=frame["curve_model"],
+        depth_km=frame["depth_km"],
     )
 
 
@@ -201,17 +240,31 @@ def _archive_waveforms(
                 records = load_records(path)
                 updates = []
                 for event in events.values():
-                    target = folder / f"{event['id']}-r{event['revision']}-waveform.png"
+                    target = (
+                        folder / f"{event['id']}-r{event['revision']}-waveform{REPORT_IMAGE_SUFFIX}"
+                    )
                     metadata = render_archive(
                         records, event, target, settings.waveform_archive_stations
                     )
                     metadata.update(source_name=path.name, source_sha256=source_hash)
-                    updates.append((event, target, metadata))
+                    section = (
+                        folder
+                        / f"{event['id']}-r{event['revision']}-waveform-section{REPORT_IMAGE_SUFFIX}"
+                    )
+                    try:
+                        metadata["section"] = render_section_archive(records, event, section)
+                    except Exception:
+                        # The row archive alone still preserves the event; a section bug must
+                        # not keep raw waveforms on disk indefinitely.
+                        LOG.exception("Record section archive failed: %s", event["id"])
+                        section.unlink(missing_ok=True)
+                        section = None
+                    updates.append((event, target, section, metadata))
                 if path.stat().st_mtime_ns != stat.st_mtime_ns:
                     continue
                 with store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    for event, target, metadata in updates:
+                    for event, target, section, metadata in updates:
                         for table, condition, params in (
                             ("events", "id=? AND revision=?", (event["id"], event["revision"])),
                             (
@@ -230,6 +283,8 @@ def _archive_waveforms(
                                 continue
                             current.pop("waveform_file")
                             current["waveform_image_file"] = str(target)
+                            if section is not None:
+                                current["waveform_section_image_file"] = str(section)
                             current["waveform_archive"] = metadata
                             db.execute(
                                 f"UPDATE {table} SET payload=? WHERE {condition}",
@@ -245,7 +300,12 @@ def _archive_waveforms(
                         for table in ("events", "revisions")
                     )
                 result["images"] += len(updates)
-                result["image_bytes"] += sum(target.stat().st_size for _, target, _ in updates)
+                result["image_bytes"] += sum(
+                    image.stat().st_size
+                    for _, target, section, _ in updates
+                    for image in (target, section)
+                    if image is not None
+                )
                 if not referenced:
                     path.unlink()
                     result["files"] += 1
@@ -261,7 +321,12 @@ def _archive_waveforms(
 def compact_old_events(
     settings, store, *, publication_lock=None, stop=None, now=None, max_events=50
 ):
-    """Compact unreviewed small/unknown events after 30 days."""
+    """Compact small/unknown events after 30 days.
+
+    Human review normally protects an event's details; an administrator can opt
+    a reviewed event back in with ``review.expire_details``, deleted ones included
+    (a later restore then shows only the summary).
+    """
     now = time.time() if now is None else now
     cutoff = now - 30 * 86400
     root = settings.root.resolve()
@@ -281,7 +346,10 @@ def compact_old_events(
                 ):
                     break
                 event = json.loads(row[0])
-                if event.get("summary_only") or review_of(event)["version"] > 0:
+                review = review_of(event)
+                if event.get("summary_only"):
+                    continue
+                if review["version"] > 0 and not review["expire_details"]:
                     continue
                 magnitude, _ = preferred_magnitude(event)
                 if magnitude is not None and magnitude >= 5:
@@ -304,6 +372,7 @@ def compact_old_events(
                         "closeup_image_file",
                         "waveform_file",
                         "waveform_image_file",
+                        "waveform_section_image_file",
                         "legacy_image",
                     ):
                         if revision.get(key):
@@ -377,6 +446,7 @@ def compact_old_events(
                     "closeup_image_file",
                     "waveform_file",
                     "waveform_image_file",
+                    "waveform_section_image_file",
                     "legacy_image",
                 ):
                     if event.get(key):
@@ -400,7 +470,7 @@ def compact_old_events(
                 if (
                     resolved.is_relative_to(root / "runtime/gdms")
                     and path.is_file()
-                    and path.stat().st_mtime
+                    and published_at(path)
                     > now - max(86400, settings.waveform_retention_hours * 3600)
                 ):
                     continue  # A recently supplied GDMS export has its own 24-hour floor.

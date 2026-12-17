@@ -97,6 +97,17 @@ class GdmsAlerts:
                 (episode, "needs_attention", reason),
             )
 
+    def download_timeout(self, row):
+        """One notice per abandoned request; the queue has already moved on."""
+        # Negative episodes keep these apart from login episodes (UNIQUE(episode,kind)).
+        episode = -int(row.get("submitted_at") or row.get("created") or time.time())
+        reason = f"{row.get('kind')}:{row.get('external_id') or '-'}"
+        with self.store.connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO gdms_alert_outbox(episode,kind,reason) VALUES(?,?,?)",
+                (episode, "download_timeout", reason),
+            )
+
     def recovered(self):
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM gdms_auth_state WHERE singleton=1").fetchone()
@@ -149,6 +160,12 @@ class GdmsAlerts:
                 "登入入口：https://gdms.cwa.gov.tw/login.php"
             )
             if row["kind"] == "needs_attention"
+            else (
+                "GDMS 下載申請逾時未完成，已放棄並讓佇列中的其他事件繼續下載。\n"
+                f"申請（資料類型:GDMS 編號）：{row['reason']}\n"
+                "該事件不再重試此申請；若仍需要這筆資料，可於 GDMS 網站確認後手動處理。"
+            )
+            if row["kind"] == "download_timeout"
             else ("GDMS 登入已恢復，下載佇列繼續執行。")
         )
         payload = dict(username="Tighnari GDMS", content=text, allowed_mentions={"parse": []})

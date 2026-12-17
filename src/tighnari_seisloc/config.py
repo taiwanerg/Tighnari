@@ -79,6 +79,19 @@ class Settings:
     adaptive_cmt_timeout_s: float = 2700
     # NET.STA.LOC.CHA rules; see processing/exclusions.py.
     excluded_channels: str = ""
+    # P-Alert real-time PGA for post-event station intensity records.
+    palert_enabled: bool = True
+    palert_url: str = ""  # private; set TIGHNARI_PALERT_URL in .env
+    # Arrival sigma for location: "legacy" (phase floor x score^2) or "score" (calibrated).
+    location_sigma: str = "legacy"
+    # Post-location rescan of unused stations (processing/rescan.py).
+    rescan: bool = True
+    # Static per-station P/S delays (assets/station_terms.json).
+    station_terms: bool = True
+    # Location outlier gate: "fixed" or "mad" (median/MAD, processing/location.py).
+    location_gate: str = "fixed"
+    # Re-solve hypotheses that lose arrivals to a better event.
+    association_research: bool = True
 
     @classmethod
     def read(cls, root=None):
@@ -125,4 +138,11 @@ class Settings:
             config.get("ADAPTIVE_WPHASE_GREENS", ""),
             max(600, min(7200, float(config.get("ADAPTIVE_CMT_TIMEOUT_S", "2700")))),
             config.get("EXCLUDED_CHANNELS", ""),
+            config.get("PALERT_ENABLED", "true").lower() in ("1", "true", "yes"),
+            config.get("PALERT_URL", ""),
+            "score" if config.get("LOCATION_SIGMA", "legacy").lower() == "score" else "legacy",
+            config.get("RESCAN", "true").lower() in ("1", "true", "yes"),
+            config.get("STATION_TERMS", "true").lower() in ("1", "true", "yes"),
+            "mad" if config.get("LOCATION_GATE", "fixed").lower() == "mad" else "fixed",
+            config.get("ASSOCIATION_RESEARCH", "true").lower() in ("1", "true", "yes"),
         )

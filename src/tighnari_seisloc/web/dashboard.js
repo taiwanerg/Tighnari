@@ -10,8 +10,8 @@ import { reviewLabel,
   map,
   drawWave,
   waveAmplitude,
-} from "./common.js?v=20261127-best-fit-v1";
-import { sourceStatus } from "./source-status.js?v=20261125-inventory-fallback-v1";
+} from "./common.js?v=20261216-depth-bound";
+import { sourceStatus } from "./source-status.js?v=20261216-depth-bound";
 let state = null,
   events = [],
   offset = 0,

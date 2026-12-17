@@ -85,6 +85,10 @@ def profile_for(magnitude):
     return PROFILES[-1]
 
 
+# Event-delay scores (VR %) closer than this count as tied.
+OFFSET_TIE_VR = 0.1
+
+
 def max_shift(band):
     """About half a period at the upper corner limits cycle skipping."""
     return int(np.clip(round(0.5 / band[1] / DT), 2, 10))
@@ -355,7 +359,14 @@ def _choose_offsets(data, mask, bank, stations, shifts_by_band, c, q, choices):
             trial = dict(chosen, **{key: round(value / DT)})
             stats, _, _ = _statistics_for(data, mask, bank, stations, shifts_by_band, trial)
             scores[trial[key]] = _search(stats, c, q, None, uncertainty=False)[0]["vr"]
-        chosen[key] = max(scores, key=lambda value: (scores[value], -abs(value)))
+        # Per-window shifts often absorb the event delay, leaving exact ties that float
+        # noise used to break differently on Windows and macOS: within OFFSET_TIE_VR of the
+        # best, the smallest delay wins.
+        best = max(scores.values())
+        chosen[key] = min(
+            (value for value in scores if scores[value] >= best - OFFSET_TIE_VR),
+            key=lambda value: (abs(value), value),
+        )
     return chosen
 
 
@@ -550,6 +561,9 @@ def invert_cap(
             reasons.append(reason)
     moment = unit * m0
     lags = primary_stats[0][4].shape[1] // 2
+    # A window without usable data has no correlation at any lag, so its argmax
+    # is the first allowed lag (+limit); report shifts only for windows that fit.
+    window_energy = primary_stats[0][2]
     station_vr = _station_vr(chosen)
     station_rows = []
     for i, site in enumerate(stations):
@@ -570,7 +584,7 @@ def invert_cap(
                 shifts_s={
                     name: float((fit["group_offsets"][g] + lags - chosen["lag"][i, g]) * DT)
                     for g, (name, _) in enumerate(GROUPS)
-                    if name in site["windows"]
+                    if name in site["windows"] and window_energy[i, g] > 0
                 },
             )
         )

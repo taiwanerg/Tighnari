@@ -38,6 +38,7 @@ def review_of(event):
             comment="",
             deleted=False,
             error=False,
+            expire_details=False,
             magnitude_override=None,
             version=0,
         ),
@@ -78,7 +79,7 @@ class ReviewConflict(ValueError):
 
 
 class ReviewStoreMixin:
-    def review_edit(self, eid, changes, expected_revision, reason):
+    def review_edit(self, eid, changes, expected_revision, reason, actor=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload FROM events WHERE id=?", (eid,)).fetchone()
@@ -101,7 +102,8 @@ class ReviewStoreMixin:
             self.update_summary(db, event)
             db.execute("INSERT INTO revisions VALUES (?,?,?)", (eid, event["revision"], payload))
             db.execute(
-                "INSERT INTO admin_audit(event_id,created_at,action,reason,before_json,after_json) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO admin_audit(event_id,created_at,action,reason,before_json,after_json,actor)"
+                " VALUES (?,?,?,?,?,?,?)",
                 (
                     eid,
                     time.time(),
@@ -109,6 +111,7 @@ class ReviewStoreMixin:
                     reason,
                     json.dumps(review_of(before), ensure_ascii=False),
                     json.dumps(review, ensure_ascii=False),
+                    actor,
                 ),
             )
         return event
@@ -149,7 +152,7 @@ class ReviewStoreMixin:
     def admin_audit(self, eid, limit=100):
         with self.connect() as db:
             rows = db.execute(
-                "SELECT id,created_at,action,reason,before_json,after_json FROM admin_audit "
+                "SELECT id,created_at,action,reason,before_json,after_json,actor FROM admin_audit "
                 "WHERE event_id=? ORDER BY id DESC LIMIT ?",
                 (eid, limit),
             ).fetchall()
@@ -161,6 +164,7 @@ class ReviewStoreMixin:
                 reason=r[3],
                 before=json.loads(r[4]),
                 after=json.loads(r[5]),
+                actor=r[6],
             )
             for r in rows
         ]

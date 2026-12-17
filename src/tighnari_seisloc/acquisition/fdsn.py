@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 import numpy as np
 from ..models import Record
+from .earthscope_auth import authorize
 from .stations import INVENTORY_BOUNDS, select_stations
 
 LOG = logging.getLogger(__name__)
@@ -265,7 +266,7 @@ def fetch_station(row, start, end, directory):
     wave, xml = Path(str(base) + ".mseed"), Path(str(base) + ".xml")
     cached = wave.exists() and xml.exists()
     if not cached:
-        client = Client(row["base"], timeout=30)
+        client = authorize(Client(row["base"], timeout=30))
         inv = client.get_stations(
             network=row["network"],
             station=row["station"],

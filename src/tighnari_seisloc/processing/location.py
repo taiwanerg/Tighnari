@@ -1,16 +1,81 @@
 """Independent P/S association, robust inversion, and empirical stability diagnostics."""
 
+import json
+from pathlib import Path
+
 import numpy as np
 from scipy.optimize import least_squares
 from ..legacy.location import distance
 from ..location_policy import BOUNDS, SUPPORT_DISTANCE_KM
-from .event_identity import same_event, arrival_overlap
+from .event_identity import ARRIVAL_TOLERANCE_S, arrival_overlap, observations, same_event
+from .wavefront import assess, describe
 
 NEAR_DISTANCE_KM = 300.0
 SUPPORT_WEIGHT = 0.5
 SUPPORT_POLICY_VERSION = "near-first-300-support-600-v1"
+SIGMA_MODE = "legacy"
 ASSOCIATION_VERSION = "confidence-hypotheses-v2"
+# A hypothesis that loses arrivals to a better one is solved again from the arrivals
+# no accepted event uses (best-first association with re-search, as QuakeNeko does).
+RESEARCH = False
+RESEARCH_VERSION = "research-v1"
+# A re-searched event needs more stations than a first-pass one: leftover arrivals of a
+# busy window readily line up into four- or five-station noise solutions.
+RESEARCH_MIN_STATIONS = 6
 TRUSTED_SCORE = 0.3
+# Outlier gate: "fixed" keeps arrivals within the phase gate of the fit; "mad" also
+# drops those farther than GATE_K robust sigmas (1.4826 MAD) from the median residual,
+# never under the phase floor, worst first and never below four arrivals.
+GATE_MODE = "fixed"
+GATE_K = 4.0
+GATE_FLOOR_S = {"P": 1.0, "S": 1.5}
+GATE_ROUNDS = 4
+# Archives longer than live retention (600 s) are associated in 5-min segment
+# cores, each extended by one 150 s association window.
+LONG_ARCHIVE_S = 900.0
+SEGMENT_S = 300.0
+SEGMENT_OVERLAP_S = 150.0
+
+
+def predict(model, lat, lon, depth_km, sta_lat, sta_lon, phase, elevation_m=0):
+    """Travel time from a source to stations; a 3-D model adds each station's correction."""
+    t = model.times(depth_km, distance(lat, lon, sta_lat, sta_lon), phase, elevation_m)
+    if hasattr(model, "delay"):
+        t = t + model.delay(lat, lon, depth_km, sta_lat, sta_lon, phase, elevation_m)
+    return t
+
+
+STATION_TERMS_PATH = Path(__file__).resolve().parents[1] / "assets" / "station_terms.json"
+# {"version": ..., "model": ..., "P": {"NET.STA": seconds}, "S": {...}}; a term is the
+# station's median arrival delay against the model and is added to the prediction.
+STATION_TERMS = {}
+
+
+def configure_station_terms(enabled=True, path=None):
+    """Load static station delays for the locator, or clear them; returns the version."""
+    global STATION_TERMS
+    STATION_TERMS = {}
+    if enabled:
+        try:
+            STATION_TERMS = json.loads(Path(path or STATION_TERMS_PATH).read_text("utf-8"))
+        except (OSError, ValueError):
+            STATION_TERMS = {}
+    return STATION_TERMS.get("version")
+
+
+def station_key(pick_id):
+    return ".".join(str(pick_id).split(".")[:2])
+
+
+def station_term(pick_id, phase, model=None):
+    """Seconds to add to a predicted arrival; zero for unknown stations or another model."""
+    if not STATION_TERMS or (model is not None and STATION_TERMS.get("model") != model.name):
+        return 0.0
+    return float(STATION_TERMS.get(phase, {}).get(station_key(pick_id), 0.0))
+
+
+def pick_term(pick, model=None):
+    return station_term(pick.get("source_id") or pick["id"], pick["phase"], model)
 
 
 def pick_confidence(pick):
@@ -21,6 +86,69 @@ def pick_confidence(pick):
     """
     score = float(pick.get("score", 1.0))
     return float(np.clip(score, 0.05, 1.0)) if np.isfinite(score) else 0.05
+
+
+def configure(*, station_terms=True, gate="fixed", research=False):
+    """Apply the locator settings: station delays, outlier gate and association re-search."""
+    global GATE_MODE, RESEARCH
+    GATE_MODE = "mad" if gate == "mad" else "fixed"
+    RESEARCH = bool(research)
+    return dict(
+        station_terms=configure_station_terms(station_terms), gate=GATE_MODE, research=RESEARCH
+    )
+
+
+def configure_sigma(mode):
+    """Select the arrival sigma: "legacy" (default) or "score" (picking.LOCATION_SIGMA)."""
+    global SIGMA_MODE
+    SIGMA_MODE = "score" if mode == "score" else "legacy"
+    return SIGMA_MODE
+
+
+def calibrated(pick):
+    return SIGMA_MODE == "score" and "location_sigma_s" in pick
+
+
+def location_sigma(pick):
+    """Arrival-time sigma for the inversion, seconds.
+
+    In "score" mode, picks carrying a score-calibrated ``location_sigma_s`` use it
+    directly. Otherwise the trigger half width with a phase floor is used, to which
+    invert() applies the score-squared weight. The calibration is off by default: on
+    the 2026-12 benchmark it improved small-event depth but pinned large events near
+    the surface (docs/ALGORITHMS.zh-TW.md).
+    """
+    if calibrated(pick):
+        return float(np.clip(pick["location_sigma_s"], 0.1, 3.0))
+    return gate_sigma(pick)
+
+
+def gate_sigma(pick):
+    """Sigma for the outlier gate: the phase floor, unchanged by score calibration.
+
+    A weak pick's larger calibrated sigma must not widen the gate, or late phases of
+    large events survive it and pull the depth.
+    """
+    return max(0.3 if pick["phase"] == "P" else 0.6, min(1.0, pick.get("sigma_s", 0.3)))
+
+
+def mad_gate(residuals, mask, phases):
+    """Narrow ``mask`` by a median/MAD residual gate (QuakeNeko qn-locate style)."""
+    kept = np.flatnonzero(mask & np.isfinite(residuals))
+    if len(kept) < 6:
+        return mask
+    med = np.median(residuals[kept])
+    robust = 1.4826 * np.median(np.abs(residuals[kept] - med))
+    floors = np.array([GATE_FLOOR_S.get(ph, 1.5) for ph in phases])
+    dev = np.abs(residuals - med)
+    out = mask.copy()
+    count = int(out.sum())
+    for i in sorted(kept, key=lambda i: -dev[i]):
+        if count <= 4 or dev[i] <= max(floors[i], GATE_K * robust):
+            break
+        out[i] = False
+        count -= 1
+    return out
 
 
 def independent(picks):
@@ -55,22 +183,39 @@ def invert(picks, model, seed=None, diagnose=False):
     times = np.array([p["time"] - anchor for p in picks])
     elev = np.array([p.get("elevation_m", 0) for p in picks])
     phases = np.array([p["phase"] for p in picks])
-    sigmas = np.array(
-        [max(0.3 if p["phase"] == "P" else 0.6, min(1.0, p.get("sigma_s", 0.3))) for p in picks]
+    sigmas = np.array([location_sigma(p) for p in picks])
+    terms = np.array([pick_term(p, model) for p in picks])
+    gates = np.maximum(1.5, 3 * np.array([gate_sigma(p) for p in picks]))
+
+    # Score evidence and auxiliary half weight do not relax outlier limits. A
+    # calibrated location sigma already grows as the score falls.
+    fit_sigmas = sigmas / np.sqrt(
+        np.array(
+            [
+                p.get("location_weight", 1.0) * (1.0 if calibrated(p) else pick_confidence(p) ** 2)
+                for p in picks
+            ]
+        )
     )
 
-    # Score-squared evidence and auxiliary half weight do not relax outlier limits.
-    fit_sigmas = sigmas / np.sqrt(
-        np.array([p.get("location_weight", 1.0) * pick_confidence(p) ** 2 for p in picks])
-    )
+    # A model with a known travel-time error growing with distance (3-D far-field ray
+    # bending) widens each pick's sigma by it, as HYPO71-style distance weighting does.
+    model_error = getattr(model, "error_s_per_km", None)
+    weights = fit_sigmas / sigmas
+    per_km = np.array([model_error[p] for p in phases]) if model_error else None
+
+    def sigma(x):
+        if per_km is None:
+            return fit_sigmas
+        d = distance(x[0], x[1], lats, lons)
+        return np.sqrt(sigmas**2 + (per_km * d) ** 2) * weights
 
     def theory(x):
-        d = distance(x[0], x[1], lats, lons)
         out = np.zeros(len(picks))
         for phase in ("P", "S"):
             mask = phases == phase
-            out[mask] = model.times(x[2], d[mask], phase, elev[mask])
-        return out
+            out[mask] = predict(model, x[0], x[1], x[2], lats[mask], lons[mask], phase, elev[mask])
+        return out + terms
 
     def residual(x):
         return np.nan_to_num(x[3] + theory(x) - times, nan=1e4)
@@ -84,11 +229,20 @@ def invert(picks, model, seed=None, diagnose=False):
         lo = np.arange(max(117, lons.min() - 0.8), min(125, lons.max() + 0.8) + 0.01, 0.25)
         depths = np.array([1, 5, 10, 20, 35, 60, 100, 180, 300])
         mesh = np.array(np.meshgrid(la, lo, depths, indexing="ij")).reshape(3, -1).T
-        dist = distance(mesh[:, 0, None], mesh[:, 1, None], lats[None, :], lons[None, :])
-        tt = np.zeros(dist.shape)
+        tt = np.zeros((len(mesh), len(picks)))
         for phase in ("P", "S"):
             mask = phases == phase
-            tt[:, mask] = model.times(mesh[:, 2, None], dist[:, mask], phase, elev[None, mask])
+            tt[:, mask] = predict(
+                model,
+                mesh[:, 0, None],
+                mesh[:, 1, None],
+                mesh[:, 2, None],
+                lats[None, mask],
+                lons[None, mask],
+                phase,
+                elev[None, mask],
+            )
+        tt += terms[None, :]
         origins = np.median(times[None, :] - tt, axis=1)
         r = (origins[:, None] + tt - times[None, :]) / fit_sigmas[None, :]
         scores = np.mean(np.minimum(r * r, 25), axis=1)
@@ -103,7 +257,7 @@ def invert(picks, model, seed=None, diagnose=False):
     for s in seeds:
         try:
             f = least_squares(
-                lambda x: residual(x) / fit_sigmas,
+                lambda x: residual(x) / sigma(x),
                 np.clip(s, np.array(BOUNDS[0]) + 1e-5, np.array(BOUNDS[1]) - 1e-5),
                 bounds=BOUNDS,
                 loss="soft_l1",
@@ -116,20 +270,26 @@ def invert(picks, model, seed=None, diagnose=False):
             continue
     if not fits:
         return None
-    fit = min(fits, key=lambda f: np.sum(np.minimum((residual(f.x) / fit_sigmas) ** 2, 16)))
-    mask = np.abs(residual(fit.x)) < np.maximum(1.5, 3 * sigmas)
+    fit = min(fits, key=lambda f: np.sum(np.minimum((residual(f.x) / sigma(f.x)) ** 2, 16)))
+    mask = np.abs(residual(fit.x)) < gates
     if mask.sum() < 4 or len({p["id"] for p, m in zip(picks, mask) if m}) < 3:
         return None
-    for _ in range(2):
+    rounds = 2 if GATE_MODE != "mad" else GATE_ROUNDS
+    for _ in range(rounds):
+        before = mask
         fit = least_squares(
-            lambda x: residual(x)[mask] / fit_sigmas[mask],
+            lambda x: residual(x)[mask] / sigma(x)[mask],
             fit.x,
             bounds=BOUNDS,
             loss="soft_l1",
             max_nfev=150,
             diff_step=1e-4,
         )
-        mask = np.abs(residual(fit.x)) < np.maximum(1.5, 3 * sigmas)
+        mask = np.abs(residual(fit.x)) < gates
+        if GATE_MODE == "mad":
+            mask = mad_gate(residual(fit.x), mask, phases)
+            if np.array_equal(mask, before):
+                break
     x = fit.x
     used_picks = [p for p, m in zip(picks, mask) if m]
     used = sorted({p["id"] for p in used_picks})
@@ -225,15 +385,16 @@ def diagnostics(e, picks, model):
     )
     lat = np.array([p["lat"] for p in picks])
     lon = np.array([p["lon"] for p in picks])
+    elev = np.array([p.get("elevation_m", 0) for p in picks])
     t = np.array([p["time"] - e["origin"] for p in picks])
     phase = np.array([p["phase"] for p in picks])
+    terms = np.array([pick_term(p, model) for p in picks])
 
     def r(x, z, indices=None):
-        d = distance(x[0], x[1], lat, lon)
-        pred = np.empty(len(picks))
+        pred = terms.copy()
         for ph in ("P", "S"):
             m = phase == ph
-            pred[m] = model.times(z, d[m], ph)
+            pred[m] += predict(model, x[0], x[1], z, lat[m], lon[m], ph, elev[m])
         val = pred + x[2] - t
         return val if indices is None else val[indices]
 
@@ -253,6 +414,12 @@ def diagnostics(e, picks, model):
     bounded = min(plausible) > 0 and max(plausible) < 350 and max(plausible) - min(plausible) <= 40
     e["depth_profile"] = profile
     e["depth_range_km"] = [min(plausible), max(plausible)]
+    # Depth trades off with origin time unless a station sits near the epicentre;
+    # distant support phases (reduced weight) do not count.
+    full = np.array([p.get("location_weight", 1.0) >= 1.0 for p in picks], dtype=bool)
+    e["nearest_station_km"] = (
+        float(np.min(distance(e["lat"], e["lon"], lat[full], lon[full]))) if full.any() else None
+    )
     e["depth_status"] = "constrained" if bounded else "poorly-constrained"
     if e["depth_km"] < 1 or e["depth_km"] > 349:
         e["depth_status"] = "boundary"
@@ -343,7 +510,18 @@ def select_arrivals(picks, event, model, max_distance=NEAR_DISTANCE_KM):
         delta = float(distance(event["lat"], event["lon"], p["lat"], p["lon"]))
         if delta > max_distance:
             continue
-        tt = float(model.times(event["depth_km"], delta, p["phase"], p.get("elevation_m", 0)))
+        tt = float(
+            predict(
+                model,
+                event["lat"],
+                event["lon"],
+                event["depth_km"],
+                p["lat"],
+                p["lon"],
+                p["phase"],
+                p.get("elevation_m", 0),
+            )
+        ) + pick_term(p, model)
         residual = abs(p["time"] - event["origin"] - tt)
         # Arrival compatibility remains mandatory; confidence only breaks the
         # competition between plausible onsets instead of widening the gate.
@@ -417,8 +595,21 @@ def support_location(near, picks, model):
             if pp is None or pp.get("score", 0) < 0.25 or pp["time"] >= p["time"]:
                 reason = "support-S-without-matching-P"
             else:
-                tp = float(model.times(near["depth_km"], delta, "P", p.get("elevation_m", 0)))
-                ts = float(model.times(near["depth_km"], delta, "S", p.get("elevation_m", 0)))
+                tp, ts = (
+                    float(
+                        predict(
+                            model,
+                            near["lat"],
+                            near["lon"],
+                            near["depth_km"],
+                            p["lat"],
+                            p["lon"],
+                            phase,
+                            p.get("elevation_m", 0),
+                        )
+                    )
+                    for phase in ("P", "S")
+                )
                 if abs((p["time"] - pp["time"]) - (ts - tp)) >= 3:
                     reason = "inconsistent-support-SP-interval"
         result["support_decisions"].append(
@@ -523,49 +714,188 @@ def association_hypotheses(remaining):
 
 
 def associate(picks, model, diagnose=True):
+    """Associate picks; long archives are split so hypothesis limits apply per segment.
+
+    association_hypotheses() tries at most 60 seed windows per pool. That bounds
+    a live window, but on an hour of aftershocks it exhausts within the first
+    minutes and every later event is silently dropped. Each segment keeps only
+    events whose origin falls in its own core, and its picks extend one
+    association window past the core, so an event near a boundary is solved
+    whole by exactly one segment.
+    """
+    if not picks:
+        return []
+    times = [p["time"] for p in picks]
+    first, last = min(times), max(times)
+    if last - first <= LONG_ARCHIVE_S:
+        return _associate_window(picks, model, diagnose)
+    events = []
+    start = first
+    while start <= last:
+        core_lo = -np.inf if start == first else start
+        core_hi = np.inf if start + SEGMENT_S > last else start + SEGMENT_S
+        window = [p for p in picks if start <= p["time"] < start + SEGMENT_S + SEGMENT_OVERLAP_S]
+        for e in _associate_window(window, model, diagnose) if window else ():
+            if core_lo <= e["origin"] < core_hi:
+                events.append(e)
+        start += SEGMENT_S
+    # Neighbouring segments may place one event on either side of a boundary.
+    accepted = []
+    for e in sorted(events, key=solution_rank, reverse=True):
+        if any(same_event(old, e, origin_window_s=15) for old in accepted):
+            continue
+        accepted.append(e)
+    return sorted(accepted, key=lambda e: e["origin"])
+
+
+def _solve(e, pool, model):
+    """Refine a starting solution against its pick pool, then admit support phases."""
+    if e is None:
+        return None
+    for _ in range(2):
+        chosen = select_arrivals(pool, e, model)
+        refined = invert(chosen, model, seed=e)
+        if refined:
+            e = refined
+    # Recheck the radius at the final location before admitting any support.
+    local = [
+        raw_pick(p)
+        for p in e["residuals"]
+        if p["used"] and distance(e["lat"], e["lon"], p["lat"], p["lon"]) <= NEAR_DISTANCE_KM
+    ]
+    e = invert(local, model, seed=e)
+    return None if e is None else support_location(e, pool, model)
+
+
+def _conflicts(e, accepted):
+    return any(
+        (shared := arrival_overlap(e, old))["count"] >= 2 and shared["fraction"] >= 0.25
+        for old in accepted
+    )
+
+
+def _unclaimed(pool, accepted):
+    claimed = [p for old in accepted for p in observations(old)]
+    return [
+        p
+        for p in pool
+        if not any(
+            p["phase"] == q["phase"]
+            and p["id"] == q["id"]
+            and abs(p["time"] - q.get("observed", q["time"])) <= ARRIVAL_TOLERANCE_S
+            for q in claimed
+        )
+    ]
+
+
+def _in_coda(e, accepted, model, share=0.5):
+    """Whether most arrivals of ``e`` fall inside an accepted event's shaking.
+
+    At every station of ``e`` an accepted event's predicted P to its S plus twice
+    S-P (at least 10 s past P) is its shaking; leftover late phases and coda onsets
+    of a large event can otherwise assemble into a phantom.
+    """
+    used = observations(e)
+    if not used or not accepted:
+        return False
+    lat = np.array([p["lat"] for p in used])
+    lon = np.array([p["lon"] for p in used])
+    elev = np.array([p.get("elevation_m", 0) for p in used])
+    t = np.array([p.get("observed", p["time"]) for p in used])
+    inside = np.zeros(len(used), bool)
+    for old in accepted:
+        tp, ts = (
+            old["origin"]
+            + predict(model, old["lat"], old["lon"], old["depth_km"], lat, lon, ph, elev)
+            for ph in ("P", "S")
+        )
+        end = np.maximum(ts + 2 * (ts - tp), tp + 10)
+        inside |= (t >= tp - 1) & (t <= end)
+    return bool(inside.sum() >= share * len(used))
+
+
+def _admissible(r, accepted, model):
+    """A re-searched solution: published, distinct, and not built from an accepted event."""
+    return not (
+        r is None
+        or r["status"] != "located"
+        or r["count"] < RESEARCH_MIN_STATIONS
+        or _conflicts(r, accepted)
+        or any(
+            abs(r["origin"] - old["origin"]) < 15
+            and distance(r["lat"], r["lon"], old["lat"], old["lon"]) < 40
+            for old in accepted
+        )
+        or _in_coda(r, accepted, model)
+    )
+
+
+def _search_leftovers(picks, accepted, model, passes=2):
+    """Search the arrivals no accepted event uses again (overlapping earthquakes)."""
+    accepted = list(accepted)
+    for _ in range(passes):
+        free = _unclaimed(picks, accepted)
+        found = []
+        for regional, pool in association_hypotheses(free):
+            r = _solve(invert(regional, model), pool, model)
+            if _admissible(r, accepted + found, model):
+                r["association_research"] = RESEARCH_VERSION
+                found.append(r)
+        if not found:
+            break
+        best = max(found, key=solution_rank)  # one per pass: the rest re-search without it
+        accepted.append(best)
+    return sorted(accepted, key=lambda e: e["origin"])
+
+
+def _accept(events, model):
+    """Accept hypotheses best first; a phase observation supports one earthquake only.
+
+    With RESEARCH a hypothesis that conflicts with an accepted event is solved once
+    more from the arrivals still unclaimed. It returns only as a published, distinct
+    solution: a near copy of an accepted event (15 s, 40 km) is its leftover phases.
+    """
+    queue = sorted(events, key=lambda row: solution_rank(row[0]), reverse=True)
+    accepted = []
+    while queue:
+        e, pool = queue.pop(0)
+        if not _conflicts(e, accepted):
+            accepted.append(e)
+            continue
+        if not RESEARCH or pool is None:
+            continue
+        free = _unclaimed(pool, accepted)
+        seed = invert(select_arrivals(free, e, model), model, seed=e)
+        r = _solve(seed, free, model)
+        if not _admissible(r, accepted, model):
+            continue
+        r["association_research"] = RESEARCH_VERSION
+        queue.append((r, None))
+        queue.sort(key=lambda row: solution_rank(row[0]), reverse=True)
+    return sorted(accepted, key=lambda e: e["origin"])
+
+
+def _associate_window(picks, model, diagnose=True):
     picks = independent(picks)
     remaining = sorted(picks, key=lambda p: p["time"])
     events = []
     for regional, pool in association_hypotheses(remaining):
-        e = invert(regional, model)
+        e = _solve(invert(regional, model), pool, model)
         if e is None:
             continue
-        for _ in range(2):
-            chosen = select_arrivals(pool, e, model)
-            refined = invert(chosen, model, seed=e)
-            if refined:
-                e = refined
-        # Recheck the radius at the final location before admitting any support.
-        local = [
-            raw_pick(p)
-            for p in e["residuals"]
-            if p["used"] and distance(e["lat"], e["lon"], p["lat"], p["lon"]) <= NEAR_DISTANCE_KM
-        ]
-        e = invert(local, model, seed=e)
-        if e is None:
-            continue
-        e = support_location(e, pool, model)
         duplicate = next(
-            (old for old in events if same_event(old, e, origin_window_s=15)),
+            (old for old, _ in events if same_event(old, e, origin_window_s=15)),
             None,
         )
         if duplicate is not None:
             if solution_rank(e) > solution_rank(duplicate):
-                events.remove(duplicate)
-                events.append(e)
+                events = [row for row in events if row[0] is not duplicate]
+                events.append((e, pool))
         else:
-            events.append(e)
-    # A phase observation cannot simultaneously support different earthquake
-    # hypotheses. Resolve competing locations globally by evidence count first.
-    accepted = []
-    for e in sorted(events, key=solution_rank, reverse=True):
-        if any(
-            (shared := arrival_overlap(e, old))["count"] >= 2 and shared["fraction"] >= 0.25
-            for old in accepted
-        ):
-            continue
-        accepted.append(e)
-    events = sorted(accepted, key=lambda e: e["origin"])
+            events.append((e, pool))
+    events = _accept(events, model)
+    if RESEARCH:
+        events = _search_leftovers(remaining, events, model)
     if diagnose:
         for e in events:
             good = [p for p in e["residuals"] if p["used"]]
@@ -599,4 +929,15 @@ def associate(picks, model, diagnose=True):
                 )
                 if baseline["depth_status"] != "constrained":
                     e["depth_status"] = baseline["depth_status"]
+    for e in events:
+        flag_teleseismic(e)
     return events
+
+
+def flag_teleseismic(e):
+    """Demote a plane-wave solution: the regional search cannot place a distant source."""
+    e["wavefront"] = assess(e)
+    if e["wavefront"]["suspected_teleseismic"]:
+        e.update(status="candidate", quality="疑似遠地地震", quality_grade="D")
+        e["quality_reasons"] = [describe(e["wavefront"])] + e.get("quality_reasons", [])
+    return e

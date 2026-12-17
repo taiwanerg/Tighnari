@@ -20,11 +20,82 @@ from .waveforms import save_records
 LOG = logging.getLogger(__name__)
 
 
+INFO_CACHE_MAX_AGE_S = 6 * 3600
+EARTHSCOPE_INFO_CACHE = "runtime/seedlink-earthscope-streams.json"
+
+
+def parse_streams(xml_text):
+    """{(network, station): {(location, channel)}} from a SeedLink INFO:STREAMS reply."""
+    info = ET.fromstring(xml_text)
+    return {
+        (s.get("network"), s.get("name")): {
+            (c.get("location", ""), c.get("seedname", "")) for c in s.findall("stream")
+        }
+        for s in info.findall("station")
+    }
+
+
+def save_streams(path, available, now=None):
+    data = dict(
+        saved_at=now if now is not None else time.time(),
+        stations=[
+            dict(network=n, station=s, streams=sorted([loc, cha] for loc, cha in streams))
+            for (n, s), streams in sorted(available.items())
+        ],
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_streams(path):
+    """(available, saved_at) from the cache, or (None, None) if absent or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        available = {
+            (r["network"], r["station"]): {tuple(x) for x in r["streams"]} for r in data["stations"]
+        }
+        return available, float(data["saved_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+def stream_groups(inventory, available=None):
+    """(network, station, {(location, band+instrument)}) per station with >=20 Hz channels.
+
+    With ``available`` (from INFO:STREAMS), keep only channels the server carries;
+    without it, trust FDSN metadata. Epochs of one station are merged.
+    """
+    groups = {}
+    for net in inventory:
+        for sta in net:
+            served = None if available is None else available.get((net.code, sta.code), set())
+            selectors = {
+                (c.location_code, c.code[:2])
+                for c in sta
+                if len(c.code) == 3
+                and (c.sample_rate or 0) >= 20
+                and (served is None or (c.location_code, c.code) in served)
+            }
+            if not selectors:
+                continue
+            key = (net.code, sta.code)
+            if key in groups:
+                groups[key][2].update(selectors)
+            else:
+                groups[key] = (net.code, sta, selectors)
+    return list(groups.values())
+
+
 class Receiver:
-    def __init__(self, provider, server, limit=60, event=None, max_data_delay_s=1800):
+    def __init__(
+        self, provider, server, limit=60, event=None, max_data_delay_s=1800, info_cache=None
+    ):
         from obspy import Stream
 
         self.provider, self.server, self.limit, self.event = provider, server, limit, event
+        self.info_cache = info_cache
         self.stream = Stream()
         self.inventory = None
         self.lock = threading.Lock()
@@ -90,7 +161,6 @@ class Receiver:
     def run(self):
         from obspy import UTCDateTime
         from obspy.clients.fdsn import Client
-        from obspy.clients.seedlink.easyseedlink import EasySeedLinkClient
 
         delay = 2
         while not self.stop.is_set():
@@ -116,31 +186,9 @@ class Receiver:
                         minlatitude=south, maxlatitude=north, minlongitude=west, maxlongitude=east
                     )
                 inventory = Client(PROVIDERS[self.provider], timeout=30).get_stations(**kwargs)
-                client = EasySeedLinkClient(self.server, autoconnect=False)
-                self.client = client
-                client.conn.timeout = 15
-                client.conn.set_net_timeout(30)
-                client.on_data = self.on_data
-                client.on_seedlink_error = lambda: self.status.update(state="串流重連中")
+                groups = stream_groups(inventory, self.available_streams())
+                client = self.new_client()
                 client.connect()
-                info = ET.fromstring(client.get_info("STREAMS"))
-                available = {
-                    (s.get("network"), s.get("name")): {
-                        (c.get("location", ""), c.get("seedname", "")) for c in s.findall("stream")
-                    }
-                    for s in info.findall("station")
-                }
-                groups = []
-                for net in inventory:
-                    for sta in net:
-                        channels = available.get((net.code, sta.code), set())
-                        selectors = {
-                            (c.location_code, c.code[:2])
-                            for c in sta
-                            if (c.location_code, c.code) in channels and c.sample_rate >= 20
-                        }
-                        if selectors:
-                            groups.append((net.code, sta, selectors))
                 if self.event:
                     # Reserve Yonaguni, then take farthest-point sites for geometry.
                     groups.sort(
@@ -214,6 +262,56 @@ class Receiver:
             self.stop.wait(delay)
             delay = min(60, delay * 2)
 
+    def new_client(self):
+        from obspy.clients.seedlink.easyseedlink import EasySeedLinkClient
+
+        client = EasySeedLinkClient(self.server, autoconnect=False)
+        self.client = client
+        client.conn.timeout = 15
+        client.conn.set_net_timeout(30)
+        client.on_data = self.on_data
+        client.on_seedlink_error = lambda: self.status.update(state="串流重連中")
+        return client
+
+    def available_streams(self):
+        """Channels the server carries, or None to trust FDSN metadata.
+
+        EarthScope has cut large INFO replies mid-way (2026-12-15: STATIONS and
+        STREAMS dropped after 50-300 s while SELECT streaming still worked), so a
+        failed INFO falls back to the last good reply instead of failing the source.
+        """
+        cached, saved_at = (None, None)
+        if self.info_cache is not None:
+            cached, saved_at = load_streams(self.info_cache)
+            if cached is not None and time.time() - saved_at < INFO_CACHE_MAX_AGE_S:
+                return cached
+        self.status.update(state="取得即時測站清單")
+        client = self.new_client()
+        try:
+            client.connect()
+            available = parse_streams(client.get_info("STREAMS"))
+        except Exception as exc:
+            self.messages.warning(
+                "info-" + type(exc).__name__,
+                "SeedLink %s INFO:STREAMS 失敗，改用%s: %s: %s",
+                self.provider,
+                "快取清單" if cached is not None else "FDSN 測站資料",
+                type(exc).__name__,
+                str(exc)[:180],
+            )
+            return cached
+        finally:
+            client.close()
+            self.client = None
+        if not available:
+            return cached
+        if self.info_cache is not None:
+            try:
+                save_streams(self.info_cache, available)
+            except OSError as exc:
+                LOG.warning("SeedLink %s 清單快取寫入失敗: %s", self.provider, exc)
+        return available
+
     def start(self):
         self.thread = threading.Thread(
             target=self.run, daemon=True, name="seedlink-" + self.provider
@@ -241,6 +339,7 @@ class Monitor:
                 "rtserve.earthscope.org:18000",
                 settings.max_stations,
                 max_data_delay_s=settings.max_data_delay_s,
+                info_cache=settings.root / EARTHSCOPE_INFO_CACHE,
             ),
         ]
         self.own_buffers = {}
@@ -323,7 +422,7 @@ class Monitor:
             return list(self.records), list(self.picks)
 
     def analyze(self):
-        from ..processing.travel import Iasp91
+        from ..processing.travel import locator_model
         from ..processing.pipeline import analyze
 
         generation = (tuple(s.generation for s in self.receivers), self.own_generation)
@@ -344,7 +443,10 @@ class Monitor:
             self.records = records
             self.data_time = max(r.end for r in records)
         if self.model is None:
-            self.model = Iasp91(self.settings.root / "runtime/iasp91.npz")
+            self.model = locator_model(self.settings.root)
+        if hasattr(self.model, "prepare"):
+            # Stations join over time; their 3-D corrections build in the background.
+            self.model.prepare((r.lat, r.lon, r.elevation_m) for r in records)
         picked = self.live_picker.update(records, self.settings.picker)
         report = analyze(records, self.model, self.settings.picker, picked=picked)
         with self.lock:
@@ -374,6 +476,7 @@ class Monitor:
                     min(60, max(20, self.settings.max_stations)),
                     event=saved,
                     max_data_delay_s=self.settings.max_data_delay_s,
+                    info_cache=self.settings.root / EARTHSCOPE_INFO_CACHE,
                 )
                 with self.lock:
                     self.far_jobs[saved["id"]] = (receiver, saved, time.time())
@@ -404,7 +507,15 @@ class Monitor:
         if matched:
             prior = self.store.get(matched)
             if prior:
-                if prior.get("status") == "located" and event["status"] != "located":
+                if prior.get("status") == "cancelled":
+                    return None
+                teleseismic = (event.get("wavefront") or {}).get("suspected_teleseismic")
+                # Only a teleseismic diagnosis may follow a located event (as a cancellation).
+                if (
+                    prior.get("status") == "located"
+                    and event["status"] != "located"
+                    and not teleseismic
+                ):
                     return None
                 event["magnitudes"] += [
                     m for m in prior.get("magnitudes", []) if m["type"] == "Mwp"
@@ -419,6 +530,14 @@ class Monitor:
         if saved is None:
             return None
         self.published[saved["id"]] = (dict(event), signature)
+        if saved["status"] == "cancelled":
+            LOG.warning(
+                "取消事件 %s（%s）：%s",
+                saved["id"],
+                saved.get("place"),
+                saved["cancellation"]["text"],
+            )
+            return saved
         self.published = {
             eid: value
             for eid, value in self.published.items()

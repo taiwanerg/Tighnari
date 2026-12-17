@@ -13,6 +13,20 @@ _MODELS = {}
 _MODEL_LOCK = threading.Lock()
 MODEL_VERSIONS = {"original": "2", "geofon": "2"}
 _REPEATED = RepeatedLog(LOG)
+PICK_THRESHOLD = 0.12
+# Weaker PhaseNet peaks are kept only as rescan candidates near a located event's
+# predicted arrivals (processing/rescan.py); they never seed or join association.
+RESCAN_THRESHOLD = 0.05
+# Location sigma (s) = a + b * (1 - score), from robust residual spread of 24k live
+# PhaseNet picks in 555 located events (host, 2026-11-15..12-15). It includes the
+# travel-time model error of that period; recalibrate after a model change.
+LOCATION_SIGMA = {"P": (0.25, 0.55), "S": (0.45, 0.70)}
+SIGMA_VERSION = "score-linear-v1"
+
+
+def location_sigma(phase, score):
+    a, b = LOCATION_SIGMA["S" if phase == "S" else "P"]
+    return a + b * (1 - float(np.clip(score, 0, 1)))
 
 
 class _PhaseNetWorker:
@@ -35,7 +49,7 @@ class _PhaseNetWorker:
             self.runner.get_loop().set_default_executor(
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="phasenet-inference")
             )
-        return self.runner.run(model.classify_async(stream, **options))
+        return self.runner.run(_classify_with_candidates(model, stream, options))
 
     def close(self):
         with self.lock:
@@ -47,6 +61,27 @@ class _PhaseNetWorker:
             finally:
                 self.executor.shutdown()
                 self.executor = self.runner = None
+
+
+async def _classify_with_candidates(model, stream, options):
+    """SeisBench classify at PICK_THRESHOLD, plus weaker peaks from the same annotation.
+
+    Aggregating one annotation twice keeps the regular picks identical to a plain
+    classify call; a lower trigger threshold would merge neighbouring peaks.
+    Returns (picks, weak), weak holding only peaks whose trigger never reached the
+    regular threshold.
+    """
+    argdict = model.default_args.copy()
+    argdict.update(options)
+    stream = model.classify_stream_pre(stream, argdict)
+    annotations = await model.annotate_async(stream, **argdict)
+    regular = model.classify_aggregate(
+        annotations, dict(argdict, P_threshold=PICK_THRESHOLD, S_threshold=PICK_THRESHOLD)
+    ).picks
+    weak = model.classify_aggregate(
+        annotations, dict(argdict, P_threshold=RESCAN_THRESHOLD, S_threshold=RESCAN_THRESHOLD)
+    ).picks
+    return list(regular), [row for row in weak if float(row.peak_value) < PICK_THRESHOLD]
 
 
 _PHASENET = _PhaseNetWorker()
@@ -160,13 +195,12 @@ def pick(record, backend="auto", weights="original"):
         result = _PHASENET.classify(
             model,
             stream,
-            P_threshold=0.12,
-            S_threshold=0.12,
             batch_size=32,
             strict=False,
         )
+        regular, weak = result
         picks = []
-        for row in result.picks:
+        for row, candidate in [*((r, False) for r in regular), *((r, True) for r in weak)]:
             stamp = float(row.peak_time)
             i = int((stamp - record.start) * record.rate)
             y = np.nan_to_num(record.velocity[:, 0])
@@ -176,6 +210,7 @@ def pick(record, backend="auto", weights="original"):
             snr = float(np.sqrt(np.mean(after**2)) / noise) if len(after) else 0
             if stamp < record.start + 8 or stamp > record.end - 2:
                 continue
+            score = float(row.peak_value)
             picks.append(
                 dict(
                     id=record.id,
@@ -184,14 +219,18 @@ def pick(record, backend="auto", weights="original"):
                     elevation_m=record.elevation_m,
                     time=stamp,
                     phase=row.phase,
-                    score=float(row.peak_value),
+                    score=score,
                     sigma_s=max(
                         0.08 if row.phase == "P" else 0.15, float(row.end_time - row.start_time) / 2
                     ),
+                    location_sigma_s=location_sigma(row.phase, score),
+                    sigma_version=SIGMA_VERSION,
                     method=f"PhaseNet/{weights}/{model.weights_version}",
                     snr=snr,
+                    **(dict(rescan_only=True) if candidate else {}),
                 )
             )
+        picks.sort(key=lambda p: p["time"])
         return picks, f"PhaseNet/{weights}/{model.weights_version}"
     except Exception as exc:
         if backend == "phasenet":

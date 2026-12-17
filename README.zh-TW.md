@@ -29,7 +29,7 @@ Tighnari-SeisLOC 接收公開測站的即時波形，以 PhaseNet 挑選 P、S �
 | **規模** | 臺灣 Wood–Anderson ML；遠震 Mwp 由獨立背景工作計算 |
 | **網站** | 波形、相位殘差、深度診斷、規模拒收原因、定位圖／JSON 下載，`/records` 統計與震央分布 |
 | **通知** | 選用的 Discord Webhook，為具有效 ML 的事件發送報告 |
-| **人工覆核** | `/hoshi` 管理後台：確認事件、修訂 ML、加註解、標記錯誤或還原 |
+| **人工覆核** | `/hoshi` 管理後台：確認事件、修訂 ML、加註解、標記錯誤或還原、停用測站 |
 | **震源機制**（實驗性） | 以 GDMS 波形計算 P 波初動解；區域 CMT／CAP 與 W-phase 研究工具 |
 
 ## 快速開始
@@ -57,7 +57,7 @@ Windows 請將 `.venv/bin/python` 換成 `.venv\Scripts\python.exe`；使用 con
 | `TIGHNARI_DISCORD_WEBHOOK` | 地震報告使用的 Discord Webhook（可多個） |
 | `TIGHNARI_PUBLIC_URL` | 對外網址，用於正式網址、Sitemap 與報告連結 |
 | `TIGHNARI_MAX_STATIONS` | 分析測站數上限（1–60） |
-| `TIGHNARI_EXCLUDED_CHANNELS` | 排除的頻道，例如 `TW.KNM.10.EH` |
+| `TIGHNARI_EXCLUDED_CHANNELS` | 排除的頻道，例如 `TW.KNM.10.EH`（也可在 `/hoshi` 測站分頁停用） |
 | `TIGHNARI_GDMS_AUTO_DOWNLOAD` | 啟用震後 GDMS 波形自動下載 |
 | `TIGHNARI_REGIONAL_CMT_ENABLED` | 啟用實驗性區域矩張量試算 |
 
@@ -117,7 +117,7 @@ research/          封存的研究摘要
 - **水平振幅合成** — Lin et al. [doi:10.1007/s44195-026-00136-x](https://doi.org/10.1007/s44195-026-00136-x)
 - **Mwp** — Tsuboi, S., Abe, K., Takano, K., & Yamanaka, Y. (1995). Rapid determination of Mw from broadband P waveforms. *Bull. Seismol. Soc. Am.*, 85(2), 606–613；Hirshorn et al. (2019)，[earthquake source parameters, pp. 12–13](https://rctwg.humboldt.edu/sites/default/files/hirshorn2019_earthquakesourceparameters.pdf)
 - **臺灣一維速度模型** — Wu, Y.-M., et al. (2007). *J. Geophys. Res.*, 112, B08312. [doi:10.1029/2007JB004983](https://doi.org/10.1029/2007JB004983)
-- **走時** — Kennett, B. L. N., & Engdahl, E. R. (1991). Traveltimes for global earthquake location and phase identification. *Geophys. J. Int.*, 105(2), 429–465（iasp91，以 ObsPy TauP 計算）
+- **走時** — Kennett, B. L. N., & Engdahl, E. R. (1991). Traveltimes for global earthquake location and phase identification. *Geophys. J. Int.*, 105(2), 429–465（iasp91，以 ObsPy TauP 計算）；臺灣一維地殼取自 Wu 等（2007）表 1，https://doi.org/10.1029/2007JB004983（用於初動射線）；定位使用 TW-PS-H14 三維 Vp/Vs 模型，Huang 等（2014），*Earth Planet. Sci. Lett.*, 392, 177（IRIS/EarthScope EMC 模型 EMC-TW-PS-H14），以一維射線加上各測站三維修正計算
 - **初動解品質** — Hardebeck, J. L., & Shearer, P. M. (2002). A new method for determining first-motion focal mechanisms. *Bull. Seismol. Soc. Am.*, 92(6), 2264–2276（HASH）；離線交叉比對使用 SKHASH
 - **機制比較** — Kagan, Y. Y. (1991). 3-D rotation of double-couple earthquake sources. *Geophys. J. Int.*, 106(3), 709–716
 - **CAP 分段波形反演** — Zhu, L., & Helmberger, D. V. (1996). Advancement in source estimation techniques using broadband regional seismograms. *Bull. Seismol. Soc. Am.*, 86(5), 1634–1641；分段時移參考 [doi:10.1029/2005JB003775](https://doi.org/10.1029/2005JB003775)

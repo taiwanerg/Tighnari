@@ -1,0 +1,18 @@
+{
+  "built_utc": "2026-12-14T05:28:45+00:00",
+  "model": "TW-PS-H14",
+  "reference": "Huang et al. (2014), Earth Planet. Sci. Lett. 392, 177 (joint Vp/Vs tomography of Taiwan), as cited by the source file's distributors.",
+  "distribution": "IRIS/EarthScope Earth Model Collaboration, model EMC-TW-PS-H14: https://data.earthscope.org/app/products/portal/emc_model_viewer.html?id=EMC-TW-PS-H14",
+  "source_file": "assets/velocity/tw_ps_h14.bin (gdms-eq TWH14 format) from QuakeNeko, AGPL-3.0, https://github.com/ExpTechTW/QuakeNeko",
+  "source_commit": "01efd56f197b680e9fb4d5d01ccf497e465236c8",
+  "source_sha256": "3ef064a0754bb378f713ac39b2efa53defa5cf195e4f2326a1bd926efa6a36d6",
+  "build_script": "scripts/build_h14_model.py",
+  "outputs": {
+    "taiwan_h14.npz": "60eca1f199d64bf173c0e9ec0b1af499f9f4fab2151a8a073a04bbba4b60ee92",
+    "taiwan_h14_first_arrival.npz": "b20517e659c203298336fad20c6f44d9c790cac47954306a00029caedf3f4e1b",
+    "taiwan_h14_rays.npz": "77b7756aa2e2ca83b5a41e552ef86c477e228b1de175106328112303c5234d01",
+    "tw_ps_h14.npz": "86831a70b29bef198bbc80a2386aeffcdc035145e91031e5c6cf1121fb9e84bd"
+  },
+  "one_d": "Slowness (harmonic) mean over 22.0-25.3N, 120.1-121.9E at each model depth, linear between depths, iasp91 below 410 km; TauP via ObsPy.",
+  "three_d": "Per-station correction: 3-D minus 1-D slowness integrated along 1-D first-arrival rays (H14 average and Wu et al. 2007 families, earliest kept), tabulated on a 5 km station-centred azimuthal-equidistant grid to 300 km."
+}

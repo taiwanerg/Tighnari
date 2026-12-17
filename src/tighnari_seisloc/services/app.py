@@ -6,9 +6,11 @@ from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 import gzip
 import json
+import logging
 from functools import lru_cache
 from pathlib import Path
 import secrets
+from typing import Literal
 import time
 import threading
 from fastapi import FastAPI, Request, HTTPException, WebSocket, WebSocketDisconnect, Query
@@ -24,11 +26,31 @@ from .http import (
     CachedStaticFiles,
     SharedTTLCache,
 )
+from .filestore import media_type
+from .records import finite
 from .store import EventStore
 from .seo import SITEMAP_SIZE, event_path, page_response, public_base, sitemap_document
+from .record_section import BAND_HZ, bandpassed, section_frame
 from .waveforms import envelope, load_records, LiveWaveforms
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def direct_json(content):
+    """JSON response that skips FastAPI's per-value jsonable_encoder walk.
+
+    Event detail and waveform frames hold tens of thousands of numbers; the walk costs
+    several times the encoding itself. Unusual values still go through the encoder.
+    """
+    from fastapi.encoders import jsonable_encoder
+
+    return Response(
+        json.dumps(
+            content, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+            default=jsonable_encoder,
+        ).encode(),
+        media_type="application/json",
+    )
 
 
 def passed_candidates(result):
@@ -76,7 +98,16 @@ def create_app(settings=None, online=True):
     settings = settings or Settings.read()
     from ..processing import exclusions
 
-    exclusions.configure(settings.excluded_channels)
+    exclusions.configure(settings.excluded_channels, settings.root)
+    from ..processing import location as _location, pipeline as _pipeline
+
+    _location.configure_sigma(settings.location_sigma)
+    _location.configure(
+        station_terms=settings.station_terms,
+        gate=settings.location_gate,
+        research=settings.association_research,
+    )
+    _pipeline.configure(rescan=settings.rescan)
     store = EventStore(settings.database)
     store.migrate(settings.root / "runtime/reports/ledger.json")
     from .monitor import Monitor
@@ -99,6 +130,10 @@ def create_app(settings=None, online=True):
     from .adaptive_cmt import AdaptiveCMT
 
     adaptive = AdaptiveCMT(settings, store, monitor.publication_lock)
+    from .palert import PAlertIntensity, load_record
+
+    palert = PAlertIntensity(settings, store)
+    palert_active = settings.palert_enabled and bool(settings.palert_url)
 
     def research_state(event):
         """(research pick or None, settled) for the latest public revision of ``event``.
@@ -144,6 +179,7 @@ def create_app(settings=None, online=True):
                         approved_cmt=approved_cmt,
                         research=research_state if settings.adaptive_cmt_enabled else None,
                         public_url=settings.public_url,
+                        palert_root=settings.root if palert_active else None,
                     )
                 ),
             ]
@@ -157,6 +193,12 @@ def create_app(settings=None, online=True):
                 tasks.append(asyncio.create_task(regional.run()))
             if settings.adaptive_cmt_enabled:
                 tasks.extend(asyncio.create_task(adaptive.run(kind)) for kind in adaptive.kinds())
+            if palert_active:
+                tasks.append(asyncio.create_task(palert.run()))
+            elif settings.palert_enabled:
+                logging.getLogger(__name__).warning(
+                    "P-Alert 震度未啟用：.env 未設定 TIGHNARI_PALERT_URL"
+                )
         try:
             yield
         finally:
@@ -165,6 +207,8 @@ def create_app(settings=None, online=True):
             focal.stopping = True
             regional.stopping = True
             adaptive.stopping = True
+            palert.stopping = True
+            palert.recorder.terminate()
             storage_stop.set()
             for task in tasks:
                 task.cancel()
@@ -179,6 +223,7 @@ def create_app(settings=None, online=True):
     app.state.focal = focal
     app.state.regional_cmt = regional
     app.state.adaptive_cmt = adaptive
+    app.state.palert = palert
     app.state.shutting_down = False
     from .admin import install_admin
 
@@ -208,6 +253,7 @@ def create_app(settings=None, online=True):
                         if settings.regional_cmt_enabled
                         else {}
                     ),
+                    **({"palert": palert.status} if palert_active else {}),
                 }
                 if online
                 else {}
@@ -277,6 +323,8 @@ def create_app(settings=None, online=True):
         mode: str = Query("live", pattern="^(all|live|historical)$"),
         status: str = Query("located", pattern="^(all|located)$"),
         exclude_no_magnitude: bool = False,
+        min_quality: str = Query("all", pattern="^(all|A|B|C)$"),
+        min_magnitude: float | None = Query(None, ge=0.1, le=9.9, allow_inf_nan=False),
     ):
         from .records import catalogue
 
@@ -287,7 +335,10 @@ def create_app(settings=None, online=True):
         if (end - start).days > 3660:
             raise HTTPException(422, "單次查詢最多十年，請縮小日期範圍")
         try:
-            return catalogue(store, start, end, mode, status, exclude_no_magnitude)
+            return catalogue(
+                store, start, end, mode, status, exclude_no_magnitude, min_quality, min_magnitude,
+                palert_root=settings.root,
+            )
         except (OverflowError, OSError, ValueError):
             raise HTTPException(422, "日期超出可查詢範圍")
 
@@ -300,9 +351,12 @@ def create_app(settings=None, online=True):
     def public_event(event):
         # Filesystem paths and legacy private settings are not part of the public API.
         event = dict(event)
-        from .records import depth_label
+        from .records import depth_fields
+        from ..processing.intensity import summary as intensity_summary
 
-        event["depth_display"] = depth_label(event)
+        event.update(depth_fields(event))
+        if (digest := intensity_summary(load_record(settings.root, event.get("id")))) is not None:
+            event["intensity"] = digest
         if event.get("summary_only"):
             return event
         result = approved_cmt(event)
@@ -344,6 +398,7 @@ def create_app(settings=None, online=True):
                 "closeup_image_file",
                 "waveform_file",
                 "waveform_image_file",
+                "waveform_section_image_file",
                 "legacy_image",
             )
         }
@@ -356,7 +411,11 @@ def create_app(settings=None, online=True):
             if current and current.get("summary_only"):
                 raise HTTPException(410, "此地震已超過詳細資料保存期限，僅保留摘要")
             raise HTTPException(404, "找不到事件或修訂")
-        return public_event(event)
+        return direct_json(public_event(event))
+
+    from .public_api import create_router as public_router
+
+    app.include_router(public_router(store, settings, public_event))
 
     @app.get("/api/earthquakes/{eid}/revisions")
     def revisions(eid: str):
@@ -368,7 +427,7 @@ def create_app(settings=None, online=True):
         eid: str,
         request: Request,
         revision: int | None = Query(None, ge=1),
-        view: str = Query("overview", pattern="^(overview|closeup)$"),
+        view: str = Query("overview", pattern="^(overview|closeup|social)$"),
     ):
         event = store.get(eid, revision)
         if event is None:
@@ -378,6 +437,17 @@ def create_app(settings=None, online=True):
             raise HTTPException(404, "找不到事件或修訂")
         if event.get("summary_only"):
             raise HTTPException(410, "此地震已超過詳細資料保存期限，僅保留摘要")
+        if view == "social":
+            if not finite(event.get("lat")) or not finite(event.get("lon")):
+                raise HTTPException(404, "此修訂沒有可用的震央")
+            from .social_plot import location_card
+
+            target = location_card(
+                event,
+                settings.root / "runtime/reports",
+                travel_cache=settings.root / "runtime/iasp91.npz",
+            )
+            return cached_file(request, target, media_type="image/png", filename=target.name)
         from .reporting import report_image
 
         event.setdefault("map_radius_km", settings.map_radius_km)
@@ -389,7 +459,7 @@ def create_app(settings=None, online=True):
             approved_cmt=approved_cmt(event),
             research=research_pick(event),
         )
-        return cached_file(request, target, media_type="image/png", filename=target.name)
+        return cached_file(request, target, media_type=media_type(target), filename=target.name)
 
     def research_pick(event):
         """Research representative shown beside the official ball, latest revision only."""
@@ -520,20 +590,53 @@ def create_app(settings=None, online=True):
             path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-cache"}
         )
 
+    def intensity_record(eid):
+        record = load_record(settings.root, eid)
+        if record is None or store.get(eid) is None:
+            raise HTTPException(404, "此事件沒有 P-Alert 震度紀錄")
+        return record
+
+    @app.get("/api/earthquakes/{eid}/intensity")
+    def intensity(eid: str):
+        record = intensity_record(eid)
+        return {k: v for k, v in record.items() if k != "basis"}
+
+    @app.get("/api/earthquakes/{eid}/intensity-image")
+    def intensity_image(
+        eid: str,
+        request: Request,
+        revision: int | None = Query(None, ge=1),
+        view: str = Query("overview", pattern="^(overview|closeup|social)$"),
+    ):
+        record = intensity_record(eid)
+        event = store.get(eid, revision) or store.get(eid)
+        from .intensity_plot import intensity_image as render_intensity
+
+        target = render_intensity(event, record, settings.root / "runtime/reports", view)
+        return cached_file(request, target, media_type="image/png", filename=target.name)
+
     @app.get("/api/earthquakes/{eid}/waveform-image")
-    def waveform_image(eid: str, request: Request, revision: int | None = Query(None, ge=1)):
+    def waveform_image(
+        eid: str,
+        request: Request,
+        revision: int | None = Query(None, ge=1),
+        layout: Literal["rows", "section"] = "rows",
+    ):
         event = store.get(eid, revision)
         if event and event.get("summary_only"):
             raise HTTPException(410, "此地震已超過詳細資料保存期限，僅保留摘要")
-        if event is None or not event.get("waveform_image_file"):
-            raise HTTPException(404, "此修訂沒有波形封存圖片")
-        path = Path(event["waveform_image_file"]).resolve()
+        key = "waveform_section_image_file" if layout == "section" else "waveform_image_file"
+        if event is None or not event.get(key):
+            raise HTTPException(
+                404, "此修訂沒有震央距剖面封存圖片" if layout == "section" else "此修訂沒有波形封存圖片"
+            )
+        path = Path(event[key]).resolve()
         if (
             not path.is_relative_to((settings.root / "runtime/reports").resolve())
             or not path.is_file()
         ):
             raise HTTPException(404, "找不到波形封存圖片")
-        return cached_file(request, path, media_type="image/png")
+        return cached_file(request, path, media_type=media_type(path))
 
     @app.get("/api/earthquakes/{eid}/download")
     def download(eid: str, revision: int | None = Query(None, ge=1)):
@@ -566,21 +669,36 @@ def create_app(settings=None, online=True):
             raise HTTPException(404, "找不到報告圖片")
         if event and event.get("summary_only"):
             raise HTTPException(410, "此地震僅保留摘要")
+        if target.suffix == ".png" and not target.is_file():
+            converted = target.with_suffix(".webp")  # Same pixels, stored as lossless WebP.
+            if converted.is_file():
+                target = converted
         with store.connect() as db:
             if db.execute(
                 "SELECT 1 FROM retention_deletions WHERE path=?", (str(target),)
             ).fetchone():
                 raise HTTPException(410, "此地震僅保留摘要")
-        if not target.is_relative_to(folder) or target.suffix != ".png" or not target.is_file():
+        if (
+            not target.is_relative_to(folder)
+            or target.suffix not in (".png", ".webp")
+            or not target.is_file()
+        ):
             raise HTTPException(404, "找不到報告圖片")
-        return FileResponse(target, media_type="image/png")
+        return FileResponse(target, media_type=media_type(target))
 
     @lru_cache(maxsize=8)
     def archived(path, mtime):
         return load_records(path)
 
     def wave_data(
-        ids=None, seconds=60, eid=None, end=None, bins=900, revision=None, include_candidates=False
+        ids=None,
+        seconds=60,
+        eid=None,
+        end=None,
+        bins=900,
+        revision=None,
+        include_candidates=False,
+        section=False,
     ):
         if eid:
             event = store.get(eid, revision)
@@ -603,6 +721,16 @@ def create_app(settings=None, online=True):
                         storage="image",
                         stations=archive["stations"],
                         image_url=f"/api/earthquakes/{eid}/waveform-image?revision={event['revision']}",
+                        image_format=Path(event["waveform_image_file"]).suffix.lstrip("."),
+                        **(
+                            dict(
+                                section_image_url=f"/api/earthquakes/{eid}/waveform-image"
+                                f"?revision={event['revision']}&layout=section",
+                                section_stations=archive.get("section", {}).get("stations", []),
+                            )
+                            if event.get("waveform_section_image_file")
+                            else {}
+                        ),
                     )
                 return dict(start=0, end=0, rows=[], unit="µm/s")
             records = archived(path, Path(path).stat().st_mtime)
@@ -628,6 +756,10 @@ def create_app(settings=None, online=True):
             end = (
                 end if end is not None else min(max(r.end for r in records), event["origin"] + 100)
             )
+            if section:
+                filtered = bandpassed(records, start=end - seconds, end=end)
+                frame = envelope(filtered, None, seconds, end, bins, picks)
+                return dict(section_frame(frame, event), layout="section", band_hz=list(BAND_HZ))
         else:
             records, picks = monitor.snapshot()
         return envelope(records, ids, seconds, end, bins, picks)
@@ -641,13 +773,27 @@ def create_app(settings=None, online=True):
         bins: int = Query(900, ge=30, le=1200),
         revision: int | None = Query(None, ge=1),
         include_candidates: bool = False,
+        layout: Literal["rows", "section"] = "rows",
     ):
+        if layout == "section" and not event_id:
+            raise HTTPException(400, "震央距剖面需要指定事件")
         ids = stations.split(",")[:16] if stations else None
         if not event_id and end is None:
             frame, _ = await live_waveforms.get(ids, seconds, bins, default_limit=None)
-            return frame
+            return await asyncio.to_thread(direct_json, frame)
         return await asyncio.to_thread(
-            wave_data, ids, seconds, event_id, end, bins, revision, include_candidates
+            lambda: direct_json(
+                wave_data(
+                    ids,
+                    seconds,
+                    event_id,
+                    end,
+                    bins,
+                    revision,
+                    include_candidates,
+                    section=layout == "section",
+                )
+            )
         )
 
     @app.websocket("/ws/waveforms")
@@ -898,6 +1044,21 @@ def create_app(settings=None, online=True):
             "關於 Tighnari SeisLOC 地震定位系統。",
         )
 
+    def detail_preloads(eid, event):
+        """Start the API requests detail.js makes first while the page itself loads.
+
+        URLs and request mode must equal detail.js's fetch() calls for the browser to reuse them.
+        """
+        from html import escape
+        from urllib.parse import quote
+
+        api = "/api/earthquakes/" + quote(eid, safe="")
+        urls = [api] if event.get("summary_only") else [api, api + "/revisions"]
+        return "".join(
+            f'<link rel="preload" as="fetch" crossorigin="anonymous" href="{escape(url, quote=True)}" />\n'
+            for url in urls
+        )
+
     @app.get("/events/{eid}")
     def detail(eid: str, request: Request):
         event = event_for(eid)
@@ -919,6 +1080,7 @@ def create_app(settings=None, online=True):
             description,
             title=f"{origin:%Y-%m-%d %H:%M} {place} · Tighnari SeisLOC",
             summary=description,
+            head=detail_preloads(eid, event),
         )
 
     app.mount("/static", CachedStaticFiles(directory=ROOT / "web"), name="static")

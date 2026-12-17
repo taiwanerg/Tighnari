@@ -12,7 +12,7 @@ import logging
 from ..acquisition.gdms import acquire_gdms, GdmsUnavailable
 from ..processing.focal import FOCAL_VERSION, LOCATION_FIELDS, first_motions, gdms_mechanism_check
 from ..processing.pipeline import analyze
-from ..processing.travel import Iasp91
+from ..processing.travel import locator_model
 from .enrichment import acceptable, merge_records, WINDOW_BEFORE, WINDOW_AFTER
 from .reporting import report_images
 from .notifications import ml_value
@@ -20,11 +20,47 @@ from .waveforms import load_records, merge_gdms_measurements, save_records
 from .gdms_alerts import GdmsAlerts, AUTH_ERRORS, ATTENTION_RETRY_S
 from ..acquisition.gdms_portal import GdmsPortal, PortalError, NeedsAttention
 from .gdms_downloads import GdmsDownloads
-from .review import magnitude_priority_sql
 from ..acquisition.fdsn import save_json
 
 
 LOG = logging.getLogger(__name__)
+
+# Event payload conditions a GDMS job needs, beyond live/located and the 24 h window.
+# Job selection must use the same rules as process(): an event it picks but process()
+# skips would sit at the head of the queue forever and starve every later event.
+ELIGIBLE_SQL = (
+    "coalesce(json_extract(e.payload,'$.summary_only'),0)=0 "
+    "AND coalesce(json_extract(e.payload,'$.region'),'tw')='tw' "
+    "AND coalesce(json_extract(e.payload,'$.review.deleted'),0)=0"
+)
+
+# Queue order: magnitude tier (whole ML units, unknown = -1), raised one tier per three
+# hours waited (an M3 overtakes a fresh M5 after six hours), then first-ready time.
+# Retries keep their place: retry_at only gates when a job is due, never the order.
+AGING_S = 3 * 3600
+# Transient failures back off from the poll interval up to this cap.
+RETRY_CAP_S = 1800
+# Failures that retrying the same request cannot fix: the job stops, other events go on.
+PERMANENT_ERRORS = {
+    "external_job_failed",
+    "external_job_timeout",
+    "download_validation_failed",
+    "download_label_collision",
+    "duplicate_external_jobs",
+    "download_links_ambiguous",
+    "export_already_archived",
+    "no_calibrated_gdms_stations",
+}
+
+
+def queue_order_sql(now):
+    magnitude = "json_extract(e.payload,'$.magnitude')"
+    tier = (
+        f"CASE WHEN typeof({magnitude}) IN ('integer','real') "
+        f"THEN CAST({magnitude} + 10 AS INTEGER) - 10 ELSE -1 END"
+    )
+    waited = f"CAST(MAX(0, {float(now)} - coalesce(j.ready_at, e.origin)) / {AGING_S} AS INTEGER)"
+    return f"({tier} + {waited}) DESC, coalesce(j.ready_at, e.origin), e.origin"
 
 
 def broadband_window(settings, origin):
@@ -59,6 +95,7 @@ class GdmsEnrichment:
         if settings.gdms_auto_download:
             portal = GdmsPortal(profile=settings.root / "runtime/gdms/edge-profile")
             self.downloads = GdmsDownloads(settings.root, store, portal)
+            self.downloads.on_timeout = self.alerts.download_timeout
             self.downloads.on_progress = self.progress
             self.downloads.recover()
         self.status = dict(
@@ -80,6 +117,9 @@ class GdmsEnrichment:
                 db.execute("ALTER TABLE gdms_jobs ADD COLUMN ready_at REAL")
             if "input_signature" not in columns:
                 db.execute("ALTER TABLE gdms_jobs ADD COLUMN input_signature TEXT")
+            if "failures" not in columns:
+                # Consecutive transient failures; drives the backoff, reset by progress.
+                db.execute("ALTER TABLE gdms_jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
         self.refresh_queue()
 
     def refresh_queue(self):
@@ -90,8 +130,7 @@ class GdmsEnrichment:
                 for r in db.execute(
                     "SELECT j.state,count(*) FROM gdms_jobs j JOIN events e ON e.id=j.event_id "
                     "WHERE e.mode='live' AND e.status='located' AND e.origin>? "
-                    "AND coalesce(json_extract(e.payload,'$.summary_only'),0)=0 "
-                    "AND coalesce(json_extract(e.payload,'$.region'),'tw')='tw' GROUP BY j.state",
+                    f"AND {ELIGIBLE_SQL} GROUP BY j.state",
                     (time.time() - 86400,),
                 )
             }
@@ -100,7 +139,10 @@ class GdmsEnrichment:
             waiting=max(0, waiting - int(bool(self.status.get("active")))),
             completed=counts.get("completed", 0),
             retained=counts.get("retained", 0),
+            failed=counts.get("failed", 0),
         )
+        if self.downloads is not None:
+            self.status["portal"] = self.downloads.holder()
 
     def progress(self, state, **fields):
         now = time.time()
@@ -129,23 +171,43 @@ class GdmsEnrichment:
                     fingerprint.update(hashlib.file_digest(handle, "sha256").digest())
         return fingerprint.hexdigest()
 
-    def finish(self, eid, state, error=None):
+    def finish(self, eid, state, error=None, *, delay=None, failed=False):
+        """Close or reschedule a job. Anything but a transient failure resets the backoff."""
         now = time.time()
+        delay = self.settings.gdms_poll_s if delay is None else delay
         with self.store.connect() as db:
             db.execute(
-                """UPDATE gdms_jobs SET state=?,error=?,updated=?,retry_at=?
-                WHERE event_id=?""",
-                (state, error, now, now + self.settings.gdms_poll_s, eid),
+                """UPDATE gdms_jobs SET state=?,error=?,updated=?,retry_at=?,
+                failures=CASE WHEN ? THEN failures ELSE 0 END WHERE event_id=?""",
+                (state, error, now, now + delay, failed, eid),
             )
         self.status.update(
             state=state,
             error=error,
             updated=now,
             active=False,
-            retry_at=max(now + self.settings.gdms_poll_s, self.status.get("download_retry_at", 0))
+            retry_at=max(now + delay, self.status.get("download_retry_at", 0))
             if state == "retry"
             else 0,
         )
+
+    def fail(self, eid, error):
+        """Classify a failure: permanent ones close the job, transient ones back off."""
+        if error in PERMANENT_ERRORS:
+            LOG.warning("GDMS 補強停止重試：%s %s", eid, error)
+            self.finish(eid, "failed", error)
+            return
+        if error in AUTH_ERRORS:
+            # Login trouble is paced globally by GdmsAlerts; the job keeps its turn.
+            self.finish(eid, "retry", error)
+            return
+        with self.store.connect() as db:
+            db.execute("UPDATE gdms_jobs SET failures=failures+1 WHERE event_id=?", (eid,))
+            row = db.execute("SELECT failures FROM gdms_jobs WHERE event_id=?", (eid,)).fetchone()
+        failures = row["failures"] if row else 1
+        poll = self.settings.gdms_poll_s
+        delay = min(RETRY_CAP_S, poll * 2 ** min(max(failures - 1, 0), 10))
+        self.finish(eid, "retry", error, delay=delay, failed=True)
 
     def authentication_ready(self):
         resume = self.settings.root / "runtime/gdms/resume-auth"
@@ -270,8 +332,8 @@ class GdmsEnrichment:
                 AND event_id IN (SELECT id FROM events WHERE origin<=?)""",
                 (now - 86400,),
             )
-            # Larger earthquakes first among due jobs.
-            order = magnitude_priority_sql("e") + ",j.retry_at,e.origin"
+            # Larger earthquakes first among due jobs, with aging so none starves.
+            order = queue_order_sql(now)
             if self.downloads is not None:
                 # A backlog must not starve the job already occupying the portal.
                 order = (
@@ -284,7 +346,7 @@ class GdmsEnrichment:
                 f"""SELECT j.event_id FROM gdms_jobs j JOIN events e ON e.id=j.event_id
                 WHERE j.state IN ('pending','retry') AND j.retry_at<=? AND j.ready_at<=?
                 AND e.mode='live' AND e.status='located' AND e.origin>? AND e.origin<?
-                AND coalesce(json_extract(e.payload,'$.summary_only'),0)=0
+                AND {ELIGIBLE_SQL}
                 ORDER BY {order} LIMIT 1""",
                 (now, now, now - 86400, ready),
             ).fetchall()
@@ -297,7 +359,7 @@ class GdmsEnrichment:
             except NeedsAttention as exc:
                 if str(exc) in AUTH_ERRORS:
                     self.alerts.login_failed(str(exc))
-                self.finish(eid, "retry", str(exc))
+                self.fail(eid, str(exc))
                 if str(exc) in AUTH_ERRORS:
                     self.status["state"] = (
                         "needs_attention" if self.alerts.blocked else "auth_retry"
@@ -307,15 +369,16 @@ class GdmsEnrichment:
             except PortalError as exc:
                 if str(exc) in AUTH_ERRORS:
                     self.alerts.login_failed(str(exc))
-                self.finish(eid, "retry", str(exc))
+                self.fail(eid, str(exc))
             except GdmsUnavailable as exc:
-                self.finish(eid, "retry", str(exc))
+                self.fail(eid, str(exc))
             except Exception as exc:
                 # Do not expose private filesystem paths, credentials, URLs or HTTP bodies.
-                self.finish(eid, "retry", type(exc).__name__)
+                self.fail(eid, type(exc).__name__)
             finally:
                 self.status["active"] = False
                 self.refresh_queue()
+                self.alerts.deliver()
         if not rows and self.status.get("state") in {"等待 GDMS 工作", "idle"}:
             self.progress("idle")
 
@@ -326,8 +389,11 @@ class GdmsEnrichment:
             or prior.get("mode") != "live"
             or prior.get("status") != "located"
             or prior.get("summary_only")
-            or prior.get("region", "tw") != "tw"
+            or (prior.get("region") or "tw") != "tw"
         ):
+            # Never return without closing the job: it would stay due and be picked
+            # again on every tick ahead of the rest of the queue.
+            self.finish(eid, "expired", "事件已刪除或不再符合 GDMS 條件")
             return
         origin = prior["origin"]
         self.progress(
@@ -381,7 +447,9 @@ class GdmsEnrichment:
         measurements = merge_gdms_measurements(original, extra)
         records = merge_records([], measurements, origin, preferred_provider="gdms")
         if self.model is None:
-            self.model = Iasp91(self.settings.root / "runtime/iasp91.npz")
+            self.model = locator_model(self.settings.root)
+            if hasattr(self.model, "prepare"):
+                self.model.prepare((r.lat, r.lon, r.elevation_m) for r in records)
         self.progress("analyzing")
         report = analyze(
             records,
@@ -399,11 +467,15 @@ class GdmsEnrichment:
         candidates.sort(key=lambda e: (-e["count"], -e["phase_count"], e["rms_s"]))
         location_changed = bool(candidates)
         candidate = dict(prior, **candidates[0]) if location_changed else dict(prior)
+        # The map shows every station that was analyzed, used or not; a kept
+        # location must still list the GDMS stations it was checked against.
+        candidate["stations"] = report.get("stations") or prior.get("stations", [])
         if location_changed:
             candidate["magnitudes"] = candidates[0]["magnitudes"] + [
                 m for m in prior.get("magnitudes", []) if m["type"] != "ML"
             ]
         candidate.pop("waveform_image_file", None)
+        candidate.pop("waveform_section_image_file", None)
         self.progress("mechanism")
         try:
             mechanism_event = candidate

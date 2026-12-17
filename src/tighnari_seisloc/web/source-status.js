@@ -1,4 +1,4 @@
-import { node, time } from "./common.js?v=20261118-hoshi-v1";
+import { node, time } from "./common.js?v=20261216-depth-bound";
 
 const stages = {
   idle: "等待符合條件的事件",
@@ -45,6 +45,9 @@ function reason(error) {
     manual_login_required: "GDMS 登入已失效，請手動登入",
     submission_not_reconciled: "下載申請結果尚未確認，持續查詢原申請",
     external_job_failed: "GDMS 端的資料製作失敗",
+    external_job_timeout: "GDMS 端逾時未完成，已放棄此申請",
+    download_validation_failed: "下載資料不完整",
+    no_calibrated_gdms_stations: "沒有可校正的 GDMS 測站",
   }[error] || (error.startsWith("submission_rejected")
     ? `GDMS 拒絕下載申請（${error.split("_").at(-1)}），將延後重試`
     : error);
@@ -75,7 +78,13 @@ export function sourceStatus(name, s, now = Date.now() / 1000) {
     row.append(link);
   }
   if (name === "gdms" && queue) {
-    detail(`最近 24 小時：待處理 ${queue.waiting} 筆 · 已發布 ${queue.completed} 筆 · 保留原結果 ${queue.retained} 筆`);
+    detail(`最近 24 小時：待處理 ${queue.waiting} 筆 · 已發布 ${queue.completed} 筆 · 保留原結果 ${queue.retained} 筆`
+      + (queue.failed ? ` · 停止重試 ${queue.failed} 筆` : ""));
+  }
+  if (name === "gdms" && s.portal) {
+    const p = s.portal;
+    const kind = p.kind === "inventory" ? "測站響應資料" : `${p.kind} 波形`;
+    detail(`GDMS 處理中的申請：${kind}，已等 ${Math.floor(p.age_s / 60)} 分鐘，${time(p.deadline)} 未完成即放棄`);
   }
   if (name === "gdms" && Number.isFinite(s.station_count)) {
     detail(`本次 GDMS 資料：${s.station_count} 站`);

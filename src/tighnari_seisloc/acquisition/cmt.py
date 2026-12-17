@@ -29,9 +29,32 @@ def geometry(event, lat, lon):
     return meters / 1000, azimuth, backward
 
 
-def _cmt_traces(event, stream, inventory, provider, *, band=BAND):
+def _cmt_traces(
+    event,
+    stream,
+    inventory,
+    provider,
+    *,
+    band=BAND,
+    need=None,
+    distance_km=None,
+    component_snr=False,
+):
+    """``need`` = (seconds before, seconds after) origin that must be recorded; default the
+    full ``[-BEFORE, AFTER)`` span. A shorter need zero-fills the unrecorded part and takes
+    noise from whatever pre-signal record exists.
+
+    With ``component_snr`` a station passes on its best single component: below 0.05 Hz
+    the horizontals of GDMS sites carry 3-30x the vertical's (tilt) noise, so a pooled
+    three-component ratio would reject clean verticals. Callers mask weak components.
+    """
     origin = float(event["origin"])
     start, end = UTCDateTime(origin - BEFORE), UTCDateTime(origin + AFTER)
+    first, last = (
+        (start, end)
+        if need is None
+        else (UTCDateTime(origin - need[0]), UTCDateTime(origin + need[1]))
+    )
     relative_times = np.arange(-BEFORE, AFTER, DT)
     groups = defaultdict(list)
     for trace in stream:
@@ -46,8 +69,8 @@ def _cmt_traces(event, stream, inventory, provider, *, band=BAND):
             or any(
                 np.ma.is_masked(t.data)
                 or not np.isfinite(t.data).all()
-                or t.stats.starttime > start + t.stats.delta
-                or t.stats.endtime < end - t.stats.delta
+                or t.stats.starttime > first + t.stats.delta
+                or t.stats.endtime < last - t.stats.delta
                 or t.stats.sampling_rate < 1
                 or clipped_counts(t.data, t.stats.sampling_rate)
                 for t in part
@@ -76,7 +99,8 @@ def _cmt_traces(event, stream, inventory, provider, *, band=BAND):
             coords = inventory.get_coordinates(part[0].id, UTCDateTime(origin))
             lat, lon = coords["latitude"], coords["longitude"]
             distance, azimuth, backward = geometry(event, lat, lon)
-            if not DISTANCE_KM[0] <= distance <= DISTANCE_KM[1]:
+            low, high = distance_km or DISTANCE_KM
+            if not low <= distance <= high:
                 continue
             part.detrend("linear").taper(0.05)
             remove_response(
@@ -98,14 +122,39 @@ def _cmt_traces(event, stream, inventory, provider, *, band=BAND):
         for trace in (z, n, e):
             times = float(trace.stats.starttime - UTCDateTime(origin)) + trace.times()
             filtered = bandpass(trace.data, dt=trace.stats.delta, band=band)
-            samples.append(np.interp(relative_times, times, filtered))
+            samples.append(
+                np.interp(relative_times, times, filtered)
+                if need is None
+                else np.interp(relative_times, times, filtered, left=0.0, right=0.0)
+            )
         radial, transverse = rotate_ne_rt(samples[1], samples[2], backward)
         data = np.array([samples[0], radial, transverse])
         lo = round((BEFORE + max(0, distance / 8 - 10)) / DT)
         hi = round((BEFORE + distance / 2.2 + 70) / DT)
-        noise = float(np.sqrt(np.mean(data[:, 30:120] ** 2)))
-        snr = float(np.sqrt(np.mean(data[:, lo:hi] ** 2)) / max(noise, 1e-30))
-        if noise <= 0 or snr < 3:
+        if need is None:
+            noise = float(np.sqrt(np.mean(data[:, 30:120] ** 2)))
+        else:
+            recorded = round(
+                (max(z.stats.starttime, n.stats.starttime, e.stats.starttime) - start) / DT
+            )
+            quiet = data[:, max(30, recorded + 30) : min(120, lo)]
+            noise = float(np.sqrt(np.mean(quiet**2))) if quiet.shape[1] >= 20 else np.nan
+        snr = (
+            float(np.sqrt(np.mean(data[:, lo:hi] ** 2)) / max(noise, 1e-30))
+            if np.isfinite(noise)
+            else 3.0  # no pre-signal record: neither favoured nor rejected
+        )
+        if component_snr and np.isfinite(noise) and noise > 0:
+            window = data[:, 30:120] if need is None else quiet
+            snr = float(
+                np.max(
+                    np.sqrt(np.mean(data[:, lo:hi] ** 2, axis=1))
+                    / np.maximum(np.sqrt(np.mean(window**2, axis=1)), 1e-30)
+                )
+            )
+        if need is None and (noise <= 0 or snr < 3):
+            continue
+        if need is not None and np.isfinite(noise) and (noise <= 0 or snr < 3):
             continue
         yield (
             dict(
@@ -148,6 +197,7 @@ def _spread(rows, limit, event, location):
 def _download(event, label, base, directory):
     from obspy import read_inventory
     from obspy.clients.fdsn import Client
+    from .earthscope_auth import authorize
 
     origin = float(event["origin"])
     start, end = UTCDateTime(origin - BEFORE), UTCDateTime(origin + AFTER)
@@ -157,7 +207,7 @@ def _download(event, label, base, directory):
     if xml.exists():
         inventory = read_inventory(str(xml))
     else:
-        client = Client(base, timeout=18)
+        client = authorize(Client(base, timeout=18))
         inventory = client.get_stations(
             network="TW" if label == "bats" else "*",
             channel=CHANNELS,
@@ -212,7 +262,7 @@ def _download(event, label, base, directory):
         from obspy.clients.fdsn.header import FDSNException
 
         try:
-            client = client or Client(base, timeout=18)
+            client = client or authorize(Client(base, timeout=18))
             downloaded = client.get_waveforms_bulk(bulk)
             replacements = {trace.id for trace in downloaded}
             existing = (
@@ -249,7 +299,18 @@ def gdms_inputs(inbox):
     ]
 
 
-def prepare(event, inputs, directory=None, *, bats_url=None, station_limit=MAX_STATIONS, band=BAND):
+def prepare(
+    event,
+    inputs,
+    directory=None,
+    *,
+    bats_url=None,
+    station_limit=MAX_STATIONS,
+    band=BAND,
+    need=None,
+    distance_km=None,
+    component_snr=False,
+):
     """Return stations, aligned displacement and source checksums for offline or live runs."""
     origin = float(event["origin"])
     pairs = list(inputs)
@@ -281,7 +342,18 @@ def prepare(event, inputs, directory=None, *, bats_url=None, station_limit=MAX_S
                     endtime=UTCDateTime(origin + AFTER),
                 )
             )
-            rows = list(_cmt_traces(event, stream, inventory, provider, band=band))
+            rows = list(
+                _cmt_traces(
+                    event,
+                    stream,
+                    inventory,
+                    provider,
+                    band=band,
+                    need=need,
+                    distance_km=distance_km,
+                    component_snr=component_snr,
+                )
+            )
             if hashes != [_sha(p) for p in (wave, xml)]:
                 raise OSError("CMT input changed")
         except (OSError, ValueError) as exc:

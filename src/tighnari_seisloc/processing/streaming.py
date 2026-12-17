@@ -5,6 +5,7 @@ import hashlib
 import numpy as np
 from ..models import Record
 from ..acquisition.fdsn import calibrated_records
+from . import exclusions
 from .picking import pick
 
 
@@ -26,9 +27,13 @@ class LiveCalibration:
 
     def __init__(self):
         self.cache = {}
+        self.rules = None
 
     def update(self, sources):
         records, errors, active = [], [], set()
+        # A changed exclusion list (Hoshi) recalibrates every station at once.
+        if self.rules != (rules := exclusions.version()):
+            self.cache, self.rules = {}, rules
         for provider, stream, inventory in sources:
             if not stream or inventory is None:
                 continue

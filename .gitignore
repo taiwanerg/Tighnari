@@ -202,6 +202,8 @@ cython_debug/
 # Local Hoshi admin credentials (including the alternate spelling)
 /login.txt
 /login.txg
+# Hoshi admin password hash
+/hoshi-admin.txt
 # Local documentation and regression suites are not published.
 /docs/
 /tests/

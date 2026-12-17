@@ -4,8 +4,6 @@ import argparse
 import logging
 from pathlib import Path
 import subprocess
-import threading
-import time
 import warnings
 from .config import Settings
 
@@ -18,7 +16,8 @@ def main(argv=None):
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
-    serve.add_argument("--no-browser", action="store_true")
+    # Kept so existing start-up commands still parse; the browser is never opened.
+    serve.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument("--verbose", action="store_true", help="顯示逐站處理與網站存取診斷日誌")
     serve.add_argument(
         "--mode", choices=["iris", "offline", "demo", "live", "replay"], default="iris"
@@ -66,8 +65,23 @@ def main(argv=None):
     compare = sub.add_parser("cmt-benchmark", help="比較獨立區域 CMT 和目錄解")
     compare.add_argument("manifest", type=Path)
     compare.add_argument("output", type=Path)
+    passwd = sub.add_parser(
+        "hoshi-passwd",
+        help="新增 Hoshi 後台帳號或變更其密碼（只存 scrypt 雜湊，其他帳號不受影響）",
+    )
+    deluser = sub.add_parser("hoshi-deluser", help="刪除 Hoshi 後台帳號，並使其登入失效")
+    users = sub.add_parser("hoshi-users", help="列出 Hoshi 後台帳號")
+    for command in (passwd, deluser):
+        command.add_argument("--username", help="管理員帳號；省略時互動輸入")
+    for command in (passwd, deluser, users):
+        command.add_argument(
+            "--file", type=Path, help="預設為 TIGHNARI_ADMIN_PASSWORD_FILE 或 hoshi-admin.txt"
+        )
+    deluser.add_argument("--yes", action="store_true", help="不再詢問確認")
     args = parser.parse_args(argv)
     settings = Settings.read()
+    if args.command in ("hoshi-passwd", "hoshi-deluser", "hoshi-users"):
+        return hoshi_accounts(settings, args)
     logging.basicConfig(
         level=logging.DEBUG if getattr(args, "verbose", False) else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -77,7 +91,21 @@ def main(argv=None):
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     from .processing import exclusions
 
-    exclusions.configure(settings.excluded_channels)
+    exclusions.configure(settings.excluded_channels, settings.root)
+    from .acquisition import earthscope_auth
+    from .config import load_settings
+
+    # Kept out of Settings so the token never appears in its repr.
+    earthscope_auth.configure(load_settings(settings.root).get("EARTHSCOPE_REFRESH_TOKEN"))
+    from .processing import location as _location, pipeline as _pipeline
+
+    _location.configure_sigma(settings.location_sigma)
+    _location.configure(
+        station_terms=settings.station_terms,
+        gate=settings.location_gate,
+        research=settings.association_research,
+    )
+    _pipeline.configure(rescan=settings.rescan)
     if not getattr(args, "verbose", False):
         from .logging_utils import RepeatedFilter
 
@@ -175,28 +203,9 @@ def main(argv=None):
         else:
             if args.travel_table:
                 parser.error(
-                    "新定位服務使用 iasp91；ExpTech 比較請使用舊版 iris-locate --travel-table"
+                    "新定位服務使用台灣 Wu2007 一維模型；ExpTech 比較請使用舊版 iris-locate --travel-table"
                 )
             app = create_app(settings, online=args.mode == "iris")
-        if not args.no_browser:
-
-            def open_browser():
-                import httpx
-                import webbrowser
-
-                for _ in range(100):
-                    try:
-                        if httpx.get(
-                            f"http://127.0.0.1:{args.port}/api/health", timeout=0.5
-                        ).is_success:
-                            webbrowser.open(f"http://127.0.0.1:{args.port}")
-                            return
-                    except httpx.HTTPError:
-                        pass
-                    time.sleep(0.1)
-
-            threading.Thread(target=open_browser, daemon=True).start()
-
         class LocalServer(uvicorn.Server):
             def handle_exit(self, sig, frame):
                 # Finish long-lived SSE/WS responses before Uvicorn waits for them.
@@ -220,6 +229,62 @@ def main(argv=None):
                 from .processing.picking import close_phase_picker
 
                 close_phase_picker()
+
+
+def hoshi_accounts(settings, args):
+    """hoshi-passwd adds or updates one account, hoshi-deluser removes one, hoshi-users lists."""
+    import getpass
+    import os
+    import sys
+
+    from .config import load_settings
+    from .services.admin import DEFAULT_PASSWORD_FILE, hash_line, read_accounts
+
+    name = args.file or Path(
+        load_settings(settings.root).get("ADMIN_PASSWORD_FILE", DEFAULT_PASSWORD_FILE)
+    )
+    path = (name if name.is_absolute() else settings.root / name).resolve()
+    try:
+        accounts = read_accounts(path) if path.exists() else {}
+    except (OSError, UnicodeError, ValueError):
+        sys.exit(f"{path} 格式無效；請先修正或移除此檔")
+    if args.command == "hoshi-users":
+        print("\n".join(accounts) if accounts else "尚無 Hoshi 後台帳號")
+        return
+    username = args.username or input("管理員帳號：").strip()
+    if args.command == "hoshi-deluser":
+        if username not in accounts:
+            sys.exit(f"找不到帳號 {username}")
+        if len(accounts) == 1:
+            print("注意：這是最後一個帳號，刪除後後台將無法登入。")
+        if not args.yes and input(f"確定刪除帳號 {username}？(y/N) ").strip().lower() != "y":
+            sys.exit("已取消")
+        del accounts[username]
+        message = f"已刪除帳號 {username}；該帳號的後台登入已失效。"
+    else:
+        password = getpass.getpass("新密碼（至少 12 字元）：")
+        if len(password) < 12:
+            sys.exit("密碼至少需要 12 個字元")
+        if password != getpass.getpass("再輸入一次："):
+            sys.exit("兩次輸入的密碼不一致")
+        try:
+            line = hash_line(username, password)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        changed = username in accounts
+        accounts[username] = line
+        message = (
+            f"已變更帳號 {username} 的密碼；該帳號既有的後台登入已失效。"
+            if changed
+            else f"已新增帳號 {username}（共 {len(accounts)} 個）。"
+        )
+    temp = path.with_name(path.name + ".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("".join(line + "\n" for line in accounts.values()))
+    os.replace(temp, path)
+    os.chmod(path, 0o600)
+    print(f"{message}（{path}）")
 
 
 def legacy_main():

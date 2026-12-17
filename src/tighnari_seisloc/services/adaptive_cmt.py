@@ -25,6 +25,7 @@ from ..acquisition.fdsn import save_json
 from ..processing.cap import DEFAULT_OFFSETS, DEPTHS as CAP_DEPTHS, invert_cap, profile_for
 from ..processing.cap import PROFILES as CAP_PROFILES, fit_waveforms
 from ..processing.cap import LIMITS as CAP_LIMITS, VERSION as CAP_VERSION
+from ..processing import aqua, exclusions
 from ..processing.cmt import BAND, DEPTHS, DT, LIMITS, invert, kagan, rtp_to_ned
 from ..processing.cmt_ensemble import (
     COMMON_PANEL,
@@ -50,7 +51,7 @@ from .regional_cmt import PUBLIC_FIELDS, SCHEDULE, analyze
 from .review import magnitude_priority_sql, review_of, visible_sql
 
 LOG = logging.getLogger(__name__)
-VERSION = "adaptive-mechanism-v4"
+VERSION = "adaptive-mechanism-v5"
 # Exit codes of a worker stopped by Ctrl+C / console close (Windows NTSTATUS, POSIX).
 INTERRUPTED_CODES = {3221225786, -1073741510, 130, -2, -15, -9}
 # A failure at one stage is retried once before it is kept until the next stage.
@@ -149,6 +150,9 @@ CAP_FALLBACK_STEPS = 1
 # Research fields shown in /hoshi beyond the public regional CMT fields.
 RESEARCH_FIELDS = (
     "profile",
+    "cap_mw",
+    "moment_band_hz",
+    "moment_fit",
     "pnl_band_hz",
     "fallback_from",
     "polarity_ray_depth_km",
@@ -474,6 +478,143 @@ def cap_candidates(event, greens, inputs, *, fallback_steps=None):
     return rows, audit
 
 
+# CAP fits 0.03-0.08 Hz, where the Wu (2007) QSEIS stores (ak135-f Qs 600 in the
+# crust) overpredict shallow-source amplitude by 20-30 % against QuakeNeko's store;
+# its Mw ran 0.09 below RMT/AutoBATS on the 2026-12-14 replay of 56 events. The size
+# of the CAP double couple is re-solved in 0.02-0.05 Hz from the median obs/syn rms
+# ratio (least squares shrank it by the waveform correlation): on the 41 replay
+# representatives Mw error went from -0.10 (median |0.11|) to +0.01 (|0.04|), with no
+# error above 0.2 once at least MOMENT_MIN_STATIONS stations remain.
+MOMENT_BAND = (0.02, 0.05)
+MOMENT_MIN_STATIONS = 4
+MOMENT_DISTANCE_KM = (50, aqua.MAX_DIST_KM)
+# AQUA gathers every station out to the store edge; the fit keeps 50-254 km.
+AQUA_GATHER_KM = (5, 257)
+
+
+def _shifted(event, north_km, east_km):
+    lat = event["lat"] + north_km / 111.195
+    return dict(event, lat=lat, lon=event["lon"] + east_km / (111.195 * np.cos(np.radians(lat))))
+
+
+def _long_period(event, inputs, band, window_s, cache):
+    """Displacement in ``band`` for AQUA-style fits, prepared once per band."""
+    if band not in cache:
+        stations, data, audit = prepare(
+            event,
+            inputs,
+            station_limit=10**6,
+            band=band,
+            need=(60, window_s + 10),
+            distance_km=AQUA_GATHER_KM,
+            # AQUA masks weak components itself; a pooled SNR lost GDMS verticals to tilt noise.
+            component_snr=True,
+        )
+        cache[band] = ([dict(s, depth_km=event["depth_km"]) for s in stations], data, audit)
+    return cache[band]
+
+
+def _within(stations, data, distance_km):
+    pick = [
+        i for i, s in enumerate(stations) if distance_km[0] <= s["distance_km"] <= distance_km[1]
+    ]
+    return [stations[i] for i in pick], data[pick] if pick else data[:0]
+
+
+def aqua_candidate(event, greens, inputs, cache):
+    """NIED AQUA-style long-period CMT (as in QuakeNeko) on Tighnari's short-period store.
+
+    On the 2026-12-14 replay its A/B solutions agreed with RMT/AutoBATS/USGS at a
+    median Kagan angle of 12 deg with Mw +0.02; selection() uses it only when no
+    other candidate qualifies.
+    """
+    band, window = aqua.band_and_window(magnitude(event))
+    stations, data, _ = _long_period(event, inputs, band, window, cache)
+    if band == aqua.STANDARD_BAND and len(stations) < aqua.MIN_INPUTS_STANDARD:
+        higher = _long_period(event, inputs, aqua.HIGHER_BAND, window, cache)
+        if len(higher[0]) > len(stations):
+            band, (stations, data, _) = aqua.HIGHER_BAND, higher
+    stations, data = _within(stations, data, (aqua.MIN_DIST_KM, aqua.MAX_DIST_KM))
+
+    def bank(north, east, depths):
+        return next(iter(greens.banks(_shifted(event, north, east), stations, depths, band=band)))[
+            1
+        ]
+
+    result = aqua.invert(event, stations, data, bank, band=band, window_s=window)
+    row = dict(id="regional_aqua", method="regional_aqua", method_version=aqua.VERSION)
+    row["green_version"] = getattr(greens, "version", None)
+    row["model"] = greens.models[0] if getattr(greens, "models", None) else None
+    if "tensor_ned_nm" not in result:
+        return dict(
+            row,
+            status="insufficient_data",
+            station_count=result.get("inputs", 0),
+            reasons=[f"aqua_{result.get('reason', result['status'])}"],
+        )
+    reasons = []
+    if result["quality"] not in ("A", "B"):
+        reasons.append(f"aqua_grade_{result['quality']}")
+    if not result["mw_star_agrees"]:
+        reasons.append("aqua_mw_disagrees_with_magnitude")
+    return dict(
+        row,
+        status="experimental" if not reasons else "unconstrained",
+        reasons=reasons,
+        quality_grade=result["quality"],
+        band_hz=result["band_hz"],
+        mw=result["mw"],
+        scalar_moment_nm=result["scalar_moment_nm"],
+        tensor_ned_nm=result["tensor_ned_nm"],
+        nodal_planes=result["nodal_planes"],
+        centroid_depth_km=result["centroid_depth_km"],
+        centroid_delay_s=result["shift_s"],
+        vr_pct=100 * result["vr"],
+        station_count=result["station_count"],
+        azimuth_gap_deg=result["azimuth_gap_deg"],
+    )
+
+
+def refit_cap_moments(event, greens, inputs, rows, cache):
+    """Re-solve the size of each CAP double couple in MOMENT_BAND, mechanism and depth fixed."""
+    window = aqua.band_and_window(magnitude(event))[1]
+    stations, data, _ = _long_period(event, inputs, MOMENT_BAND, window, cache)
+    stations, data = _within(stations, data, MOMENT_DISTANCE_KM)
+    audit = dict(band_hz=list(MOMENT_BAND), station_count=len(stations))
+    for row in rows:
+        if row.get("tensor_ned_nm") is None or row.get("centroid_depth_km") is None:
+            continue
+        fit = None
+        if stations:
+            depth = float(row["centroid_depth_km"])
+            bank = next(iter(greens.banks(event, stations, (depth,), band=MOMENT_BAND)))[1][0]
+            fit = aqua.fixed_moment(
+                stations,
+                data,
+                bank,
+                row["tensor_ned_nm"],
+                window_s=window,
+                min_stations=MOMENT_MIN_STATIONS,
+            )
+        if fit is None:
+            row["moment_band_hz"] = row.get("band_hz")
+            continue
+        scale = fit["amplitude_moment_nm"] / row["scalar_moment_nm"]
+        row.update(
+            cap_mw=row["mw"],
+            mw=fit["mw_amplitude"],
+            scalar_moment_nm=fit["amplitude_moment_nm"],
+            tensor_ned_nm=(np.asarray(row["tensor_ned_nm"]) * scale).tolist(),
+            moment_band_hz=list(MOMENT_BAND),
+            moment_fit=dict(
+                vr_pct=100 * fit["vr"],
+                station_count=fit["station_count"],
+                shift_s=fit["shift_s"],
+            ),
+        )
+    return audit
+
+
 def candidate_view(row):
     fields = (*PUBLIC_FIELDS, *RESEARCH_FIELDS, "id", "supplemental_station_count")
     view = {k: row[k] for k in fields if k in row}
@@ -505,6 +646,10 @@ def selection(rows, *, large=False):
     if regional:
         top = max(r["validation_vr_pct"] for r in regional)
         qualified.extend(r for r in regional if top - r["validation_vr_pct"] <= SAME_PANEL_MARGIN)
+    # AQUA only fills in: as an extra cross-check it turned one of 57 replay events
+    # ambiguous and corrected none (2026-12-14), so it never vetoes another method.
+    if any(r["id"] != "regional_aqua" for r in qualified):
+        qualified = [r for r in qualified if r["id"] != "regional_aqua"]
     if not qualified:
         waiting = any(r["status"] == "waiting" for r in rows)
         state = dict(status="waiting" if waiting else "unconstrained", candidates=[])
@@ -527,6 +672,7 @@ def selection(rows, *, large=False):
         "iris_cap": 2,
         "iris_gdms_anchored": 2,
         "regional_phase_windows": 2,
+        "regional_aqua": 2,
         "regional_multiband": 3,
         "regional_short": 4,
         "global": -1 if large else 5,
@@ -687,7 +833,21 @@ class AdaptiveCMT:
             )
         elif iris or inputs:
             cap_rows, audit["cap"] = cap_candidates(event, self.cap_greens, [*iris, *inputs])
+            prepared = {}
+            try:
+                audit["cap_moment"] = refit_cap_moments(
+                    event, self.cap_greens, [*iris, *inputs], cap_rows, prepared
+                )
+            except Exception:
+                LOG.exception("CAP moment refit failed; keeping the CAP-band Mw")
             rows.extend(cap_rows)
+            try:
+                rows.append(aqua_candidate(event, self.cap_greens, [*iris, *inputs], prepared))
+            except Exception:
+                LOG.exception("AQUA candidate failed")
+                rows.append(
+                    dict(id="regional_aqua", status="failed", reasons=["aqua_calculation_failed"])
+                )
         if not iris and stage < len(SCHEDULE) - 1:
             rows[0].update(status="waiting", reasons=["waiting_for_regional_waveforms"])
         if stage == len(SCHEDULE) - 1 and rows[1]["status"] == "waiting":
@@ -779,7 +939,7 @@ class AdaptiveCMT:
             inputs=[(provider, str(wave), str(xml)) for provider, wave, xml in inputs],
             regional_store=self.settings.regional_cmt_store,
             global_store=self.settings.adaptive_global_store,
-            excluded_channels=self.settings.excluded_channels,
+            excluded_channels=exclusions.rule_text(),
         )
         # Windows may briefly lock files of a killed worker; never fail on cleanup.
         with TemporaryDirectory(
@@ -952,6 +1112,13 @@ class AdaptiveCMT:
                 and time.time() - event["origin"] <= MAX_AGE
             ):
                 job = dict(status="waiting", candidates=[])
+            elif kind in saved and json.loads(saved[kind]["payload"]).get(
+                "location"
+            ) == event_geometry(event):
+                # Past the rerun window nothing recalculates, so the last result for this
+                # hypocentre is final. GDMS cleanup deletes the raw inbox after 24 h, which
+                # changes the input signature but not the result.
+                job = json.loads(saved[kind]["payload"])
             else:
                 continue
             if (

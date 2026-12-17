@@ -12,11 +12,20 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pyproj import Geod
 from shapely.geometry import shape, mapping
-from .records import VERY_SHALLOW, depth_label, finite
+from .filestore import REPORT_IMAGE_SUFFIX, save_image
+from .records import (
+    APPROXIMATE,
+    UNKNOWN_DEPTH,
+    UPPER_BOUND,
+    VERY_SHALLOW,
+    depth_label,
+    depth_unresolved_reason,
+    finite,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TZ = ZoneInfo("Asia/Taipei")
-REPORT_STYLE_VERSION = "29"
+REPORT_STYLE_VERSION = "30"
 CMT_REPORT_MARKER = "-regional-cmt-"
 REPORT_SIZE = (1440, 1140)
 _CIRCLE_ANTIALIAS = 4
@@ -34,14 +43,20 @@ COLORS = dict(
 
 def depth_display(event):
     label = depth_label(event)
-    if label == VERY_SHALLOW:
-        depth = event.get("depth_km")
-        return f"{label} · 最佳擬合 {max(depth, 0.0):.1f} km" if finite(depth) else label
-    if label != "不明":
-        return f"{label} · 有約束"
     depth = event.get("depth_km")
+    if label == VERY_SHALLOW:
+        return f"{label} · 最佳擬合 {max(depth, 0.0):.1f} km" if finite(depth) else label
+    if label.startswith(APPROXIMATE):
+        low, high = event["depth_range_km"]
+        return f"{label} · 最佳擬合 {depth:.1f} km（{max(low, 0):g}–{high:g} km）"
+    if label.startswith(UPPER_BOUND):
+        return f"{label} · 無法排除地表，深度範圍 0–{label[2:]}"
+    if label != UNKNOWN_DEPTH:
+        return f"{label} · 有約束"
     reasons = event.get("quality_reasons") or []
-    reason = next((value for value in reasons if "深度" in value), None)
+    reason = depth_unresolved_reason(event) or next(
+        (value for value in reasons if "深度" in value), None
+    )
     if reason is None:
         reason = (
             "深度約束不足"
@@ -59,10 +74,21 @@ class MapStyle:
     epicenter_halo: bool = False
 
 
-def draw_epicenter(image, center, radius=20, *, outline="white", halo=False):
+def draw_epicenter(
+    image,
+    center,
+    radius=20,
+    *,
+    outline="white",
+    halo=False,
+    fill="#fb876e",
+    halo_color=None,
+    halo_width=7,
+    outline_width=1,
+):
     """Round each star corner with a quadratic curve, then supersample its edges."""
     antialias = 4
-    half = math.ceil(radius + 6)
+    half = math.ceil(radius + max(6, halo_width / 2 + 2))
     size = half * 2
     marker = Image.new("RGBA", (size * antialias, size * antialias))
     vertices = [
@@ -82,16 +108,39 @@ def draw_epicenter(image, center, radius=20, *, outline="white", halo=False):
             path.append(tuple((point + half) * antialias))
     draw = ImageDraw.Draw(marker)
     if halo:
-        draw.line(path + [path[0]], fill=COLORS["ocean"], width=7 * antialias, joint="curve")
-    draw.polygon(path, fill="#fb876e")
+        draw.line(
+            path + [path[0]],
+            fill=halo_color or COLORS["ocean"],
+            width=halo_width * antialias,
+            joint="curve",
+        )
+    draw.polygon(path, fill=fill)
     if outline:
-        draw.line(path + [path[0]], fill=outline, width=antialias, joint="curve")
+        draw.line(path + [path[0]], fill=outline, width=outline_width * antialias, joint="curve")
     marker = marker.resize((size, size), Image.Resampling.LANCZOS)
     image.paste(marker, (round(center[0] - half), round(center[1] - half)), marker)
 
 
 def local_time(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def moment_magnitude(event, approved_cmt=None, research=None):
+    """(type, value, count, note) of the second header box.
+
+    Mwp when the teleseismic P method solved; otherwise the Mw of the approved regional
+    CMT, else of the automatic research pick, so local events still show a moment magnitude.
+    """
+    mwp = next((m for m in event.get("magnitudes") or [] if m.get("type") == "Mwp"), {})
+    if finite(mwp.get("value")):
+        return "Mwp", mwp["value"], mwp.get("count", 0), (
+            "可能飽和" if mwp.get("saturation_risk") else None
+        )
+    cmt = approved_cmt if (approved_cmt or {}).get("status") == "experimental" else None
+    for row, note in ((cmt, "區域 CMT（實驗）"), (research, "研究解（未核准）")):
+        if row and finite(row.get("mw")):
+            return "Mw", row["mw"], row.get("station_count") or 0, note
+    return "Mwp", None, mwp.get("count", 0), "資料不足"
 
 
 def research_tag(research):
@@ -122,16 +171,21 @@ def report_image(
         if approved_cmt and approved_cmt.get("status") in ("experimental", "ambiguous")
         else "-"
     )
-    target = (
-        Path(directory)
-        / f"{event['id']}-r{event['revision']}-style{REPORT_STYLE_VERSION}{separator}"
-        f"{suffix}{research_tag(research)}.png"
+    stem = (
+        f"{event['id']}-r{event['revision']}-style{REPORT_STYLE_VERSION}{separator}"
+        f"{suffix}{research_tag(research)}"
     )
+    target = Path(directory) / (stem + REPORT_IMAGE_SUFFIX)
     # Bound lock memory and coalesce website/Discord requests for the same artifact.
     with _REPORT_LOCKS[hash(str(target)) % len(_REPORT_LOCKS)]:
+        legacy = target.with_name(stem + ".png")
+        if not target.exists() and legacy.exists():
+            return legacy  # Rendered before the WebP change; the pixels are the same.
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".png", delete=False) as f:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, suffix=REPORT_IMAGE_SUFFIX, delete=False
+            ) as f:
                 temporary = Path(f.name)
             try:
                 render_map(
@@ -253,6 +307,19 @@ def arrival_circles(event, model):
         if observed is None or not math.isfinite(observed):
             continue
         elapsed = observed - event["origin"]
+        if hasattr(model, "delay"):
+            # The station's 3-D correction at the hypocentre, so the circle stays a 1-D radius.
+            elapsed -= float(
+                model.delay(
+                    event["lat"],
+                    event["lon"],
+                    event["depth_km"],
+                    pick["lat"],
+                    pick["lon"],
+                    "P",
+                    pick.get("elevation_m", 0),
+                )
+            )
         times = model.times(event["depth_km"], distances, "P", pick.get("elevation_m", 0))
         for i in range(len(distances) - 1):
             a, b = float(times[i]), float(times[i + 1])
@@ -273,13 +340,22 @@ def arrival_circles(event, model):
 
 def event_circles(event, travel_cache):
     """Shared observed-arrival geometry for web and both report views."""
-    if not event or not event.get("travel_model", "").startswith("iasp91-first-arrival"):
+    from ..processing.travel import Iasp91, TaiwanWu2007
+    from ..processing.travel3d import TaiwanH14_3D, shared_h14_3d
+
+    name = (event or {}).get("travel_model", "")
+    if not name.startswith((Iasp91.name, TaiwanWu2007.name, TaiwanH14_3D.name)):
         return []
     if not any(p.get("used") and p.get("phase") == "P" for p in event.get("residuals", [])):
         return []
-    from ..processing.travel import Iasp91
-
-    return arrival_circles(event, Iasp91(travel_cache))
+    # Circles must use the model the event was located with.
+    if name == TaiwanH14_3D.name:
+        model = shared_h14_3d(Path(travel_cache).parent / "tw_ps_h14_3d")
+    elif name == TaiwanWu2007.name:
+        model = TaiwanWu2007()
+    else:
+        model = Iasp91(travel_cache)
+    return arrival_circles(event, model)
 
 
 def circle_points(circle):
@@ -397,10 +473,16 @@ def render_map(
     if event:
         d.text((30, 100), "發震時間 UTC+8", font=font(20), fill=COLORS["muted"])
         d.text((30, 140), local_time(event["origin"]), font=font(21), fill=COLORS["text"])
-        mags = {m["type"]: m for m in event.get("magnitudes", [])}
-        for kind, x, color in (("ML", 15, COLORS["accent"]), ("Mwp", 220, "#b9bbeb")):
-            m = mags.get(kind, {})
-            value = m.get("value")
+        ml = next((m for m in event.get("magnitudes", []) if m["type"] == "ML"), {})
+        ml_note = (
+            "資料不足" if ml.get("value") is None
+            else "可能飽和" if ml.get("saturation_risk") else None
+        )
+        boxes = (
+            (("ML", ml.get("value"), ml.get("count", 0), ml_note), 15, COLORS["accent"]),
+            (moment_magnitude(event, approved_cmt, research), 220, "#b9bbeb"),
+        )
+        for (kind, value, count, note), x, color in boxes:
             d.rectangle((x, 182, x + (186 if kind == "ML" else 202), 380), outline=color, width=3)
             label_baseline = 235
             d.text((x + 13, label_baseline), kind, font=font(31), fill=color, anchor="ls")
@@ -408,7 +490,7 @@ def render_map(
             label_width = d.textlength(kind, font=font(31))
             d.text(
                 (x + 23 + label_width, label_bottom),
-                f"{m.get('count', 0)} 個",
+                f"{count} 個" if kind != "Mw" else f"{count} 站",
                 font=font(20),
                 fill=COLORS["muted"],
                 anchor="lb",
@@ -419,8 +501,7 @@ def render_map(
                 font=font(60),
                 fill=color,
             )
-            if value is None or m.get("saturation_risk"):
-                note = "資料不足" if value is None else "可能飽和"
+            if note:
                 d.text((x + 13, 346), note, font=font(18), fill=COLORS["muted"])
         fitted_text((30, 410), event.get("place", "推估震央"), 40, COLORS["text"])
         fields = [
@@ -488,5 +569,5 @@ def render_map(
     draw_footer(img, event, font, COLORS, ROOT, approved_cmt=approved_cmt, research=research)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    img.save(target)
+    save_image(img, target)
     return target

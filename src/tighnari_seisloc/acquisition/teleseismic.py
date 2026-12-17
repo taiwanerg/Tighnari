@@ -14,6 +14,7 @@ LOG = logging.getLogger(__name__)
 
 def estimate(event, directory, limit=20, *, max_stations=60):
     from obspy.clients.fdsn import Client
+    from .earthscope_auth import authorize
     from obspy.taup import TauPyModel
     from obspy import UTCDateTime, read, read_inventory
     from obspy.geodetics import gps2dist_azimuth
@@ -61,7 +62,9 @@ def estimate(event, directory, limit=20, *, max_stations=60):
         stem = f"{row['network']}.{row['station']}"
         wave, xml = directory / (stem + ".mseed"), directory / (stem + ".xml")
         if not (wave.exists() and xml.exists()):
-            client = Client("https://geofon.gfz.de" if row["network"] == "GE" else base, timeout=30)
+            client = authorize(
+                Client("https://geofon.gfz.de" if row["network"] == "GE" else base, timeout=30)
+            )
             inv = client.get_stations(
                 network=row["network"],
                 station=row["station"],

@@ -118,6 +118,18 @@ def load_records(path):
         return [Record(**row, velocity=data[str(i)]) for i, row in enumerate(metadata)]
 
 
+def _display_precision(*values):
+    """Round amplitudes to 1e-4 of the segment peak, far below one pixel of a drawn trace.
+
+    Full float64 text is about three times longer and is the bulk of a waveform frame.
+    """
+    peak = max((float(np.max(np.abs(v))) for v in values if v.size), default=0.0)
+    if not np.isfinite(peak) or peak <= 0:
+        return values
+    decimals = int(np.clip(4 - np.floor(np.log10(peak)), 0, 15))
+    return tuple(np.round(v, decimals) for v in values)
+
+
 def envelope(records, ids=None, seconds=60, end=None, bins=900, picks=()):
     records = [r for r in records if ids is None or r.id in ids]
     end = end if end is not None else max((r.end for r in records), default=0)
@@ -140,9 +152,11 @@ def envelope(records, ids=None, seconds=60, end=None, bins=900, picks=()):
         # Reduce all bins in NumPy instead of thousands of Python loops per viewer.
         starts = split[:-1]
         valid = np.logical_and.reduceat(np.isfinite(z), starts)
+        low = np.minimum.reduceat(z, starts)[valid]
+        high = np.maximum.reduceat(z, starts)[valid]
         samples = np.column_stack(
-            (ts[starts], np.minimum.reduceat(z, starts), np.maximum.reduceat(z, starts))
-        )[valid].tolist()
+            (np.round(ts[starts][valid], 4), *_display_precision(low, high))
+        ).tolist()
         row["segments"].append(samples)
         row["picks"] = [
             dict(

@@ -5,14 +5,24 @@ from pathlib import Path
 import json
 from .picking import pick
 from .location import associate
+from .rescan import rescan as rescan_event
 from .magnitude import taiwan_ml
 from .geography import place_name
 from ..acquisition.fdsn import save_json
 
 LOG = logging.getLogger(__name__)
+RESCAN = True
 
 
-def analyze(records, model, backend="auto", cache=None, *, picked=None, measurement_records=None):
+def configure(*, rescan=True):
+    """Process-wide default for the post-location rescan (TIGHNARI_RESCAN)."""
+    global RESCAN
+    RESCAN = bool(rescan)
+
+
+def analyze(
+    records, model, backend="auto", cache=None, *, picked=None, measurement_records=None, rescan=None
+):
     picks = []
     methods = {}
     cache = Path(cache) if cache else None
@@ -21,7 +31,7 @@ def analyze(records, model, backend="auto", cache=None, *, picked=None, measurem
 
     for r in () if picked is not None else records:
         fingerprint = hashlib.sha256(r.velocity.tobytes()).hexdigest()[:16]
-        key = f"{r.id}-{r.start:.3f}-{fingerprint}-{backend}-v1.json"
+        key = f"{r.id}-{r.start:.3f}-{fingerprint}-{backend}-v2.json"
         target = cache / key if cache else None
         if target and target.exists():
             row = json.loads(target.read_text())
@@ -35,6 +45,9 @@ def analyze(records, model, backend="auto", cache=None, *, picked=None, measurem
         methods[r.id] = method
     if picked is not None:
         picks, methods = picked
+    # Sub-threshold PhaseNet peaks only serve the post-location rescan.
+    weak = [p for p in picks if p.get("rescan_only")]
+    picks = [p for p in picks if not p.get("rescan_only")]
     # Automatic energy-detector fallback is a trigger, not a classified P/S phase.
     # Keep those diagnostics visible without fitting noise into earthquake locations.
     location_picks = (
@@ -43,6 +56,8 @@ def analyze(records, model, backend="auto", cache=None, *, picked=None, measurem
         else picks
     )
     events = associate(location_picks, model) if location_picks else []
+    if RESCAN if rescan is None else rescan:
+        events = [rescan_event(event, records, weak, model) for event in events]
     for event in events:
         event["place"] = place_name(event["lat"], event["lon"])
         ml = taiwan_ml(
