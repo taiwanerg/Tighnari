@@ -11,7 +11,7 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-[線上即時展示](https://tighnari.kuuchi.idv.tw/)
+[Online Demo](https://tighnari.twerg.org/)
 
 </div>
 
