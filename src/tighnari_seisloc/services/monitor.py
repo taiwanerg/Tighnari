@@ -8,7 +8,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 import hashlib
-from ..acquisition.fdsn import PROVIDERS
+from ..acquisition.fdsn import CHANNELS, PROVIDERS
 from ..acquisition.stations import INVENTORY_BOUNDS, select_stations
 from ..processing.event_identity import same_event
 from ..logging_utils import RepeatedLog
@@ -167,7 +167,7 @@ class Receiver:
             try:
                 kwargs = dict(
                     starttime=UTCDateTime(),
-                    channel="BH?,HH?,HN?,EH?",
+                    channel=CHANNELS,
                     level="response",
                     includerestricted=False,
                 )
@@ -352,7 +352,13 @@ class Monitor:
         self.far_jobs = {}
         self.lock = threading.Lock()
         self.publication_lock = threading.Lock()
-        self.calibration = LiveCalibration()
+        self.calibration = LiveCalibration(
+            qc=settings.channel_qc, teleseismic_qc=settings.teleseismic_qc
+        )
+        self.guard = None
+        self.interference = []
+        self.candace_status = dict(state="waiting")
+        self.cwa = None
         self.live_picker = LivePicker()
         self.messages = RepeatedLog(LOG)
         self.data_time = None
@@ -430,6 +436,18 @@ class Monitor:
             return
         sources = [(s.provider, *s.snapshot()) for s in self.receivers]
         records, errors = self.calibration.update(sources)
+        if self.settings.teleseismic_qc and self.guard:
+            from ..processing.channel_qc import interference
+
+            self.interference = interference(records, self.guard.current)
+        for item in errors:
+            if item.get("stage") == "qc":
+                self.messages.warning(
+                    ("qc", item["station"], item["error"]),
+                    "頻道品質檢查排除 %s：%s",
+                    item["station"],
+                    item["error"],
+                )
         with self.lock:
             expired = [sid for sid, b in self.own_buffers.items() if time.time() - b["end"] > 600]
             for sid in expired:
@@ -453,8 +471,30 @@ class Monitor:
             self.picks = report["picks"]
         self.last_generation = generation
         self.analysis_at = time.time()
-        self.error = None if not errors else f"{len(errors)} 個校正片段拒收"
+        excluded = sum(e.get("stage") == "qc" for e in errors)
+        rejected = len(errors) - excluded
+        notes = [f"{rejected} 個校正片段拒收"] * bool(rejected)
+        notes += [f"{excluded} 個頻道品質檢查排除"] * bool(excluded)
+        self.error = "；".join(notes) or None
         for event in report["events"]:
+            if self.settings.candace or self.settings.candace_auto:
+                from ..processing.candace import compare
+
+                windows = self.guard.current if self.guard else ()
+                evidence = [
+                    item
+                    for source in self.candace_status.get("sources", [])
+                    if (item := compare(event, source, windows))
+                ]
+                if evidence:
+                    event["candace"] = max(
+                        evidence,
+                        key=lambda e: (
+                            e["consistent"],
+                            bool(e["catalogue_id"]),
+                            -abs(e["p_delta_s"]),
+                        ),
+                    )
             event["map_radius_km"] = self.settings.map_radius_km
             if self.stopping:
                 return
@@ -756,10 +796,85 @@ class Monitor:
                 )
             await asyncio.sleep(10)
 
+    def candace_scan(self, receiver):
+        from ..processing.candace import catalogue_match, compare, locate_sources, triggers
+        from .review import visible_sql
+        from obspy import UTCDateTime
+
+        stream, inventory = receiver.snapshot()
+        if not stream or not inventory:
+            return dict(state="waiting", receiver=receiver.status["state"])
+        now = time.time()
+        stream.trim(UTCDateTime(now - 1200), UTCDateTime(now))
+        picks = triggers(stream, inventory)
+        sources = locate_sources(picks)
+        source = sources[0] if sources else None
+        status = dict(state="monitoring", checked_at=now, triggers=len(picks))
+        if source:
+            windows = self.guard.current if self.guard else ()
+            status.update(
+                state="detected",
+                sources=sources,
+                source=source,
+                catalogue_id=catalogue_match(source, windows),
+            )
+            # Remote data can arrive after a local candidate has left the live buffer.
+            status["comparisons"] = []
+            with self.store.connect() as db:
+                for distant in sources:
+                    rows = db.execute(
+                        "SELECT id,payload FROM events WHERE mode='live' AND status='located' "
+                        "AND origin BETWEEN ? AND ? AND " + visible_sql(),
+                        (distant["p_time"] - 120, distant["p_time"] + 40),
+                    )
+                    status["comparisons"].extend(
+                        dict(event_id=row["id"], **evidence)
+                        for row in rows
+                        if (evidence := compare(json.loads(row["payload"]), distant, windows))
+                    )
+        return status
+
+    async def candace_loop(self):
+        from ..processing.candace import TAIWAN
+
+        receiver = Receiver(
+            "earthscope",
+            "rtserve.earthscope.org:18000",
+            limit=24,
+            event=dict(lat=TAIWAN[0], lon=TAIWAN[1]),
+            max_data_delay_s=self.settings.max_data_delay_s,
+            info_cache=self.settings.root / EARTHSCOPE_INFO_CACHE,
+        )
+        receiver.start()
+        try:
+            while not self.stopping:
+                try:
+                    status = await asyncio.to_thread(self.candace_scan, receiver)
+                    if self.settings.candace_auto:
+                        from .candace_control import process
+
+                        status["auto"] = await asyncio.to_thread(
+                            process, self.store, status, self.guard, self.cwa
+                        )
+                    self.candace_status = status
+                except Exception as exc:
+                    self.candace_status = dict(state="error", error=type(exc).__name__)
+                    self.messages.warning(("candace", type(exc).__name__), "Candace 失敗：%s", exc)
+                await asyncio.sleep(30)
+        finally:
+            receiver.terminate()
+            if receiver.thread:
+                await asyncio.to_thread(receiver.thread.join, 2)
+
     async def run(self):
         for receiver in self.receivers:
             receiver.start()
         far_task = asyncio.create_task(self.far_loop()) if self.settings.live_mwp else None
+        candace_task = (
+            asyncio.create_task(self.candace_loop())
+            if self.settings.candace or self.settings.candace_auto
+            else None
+        )
         try:
             while True:
                 try:
@@ -778,6 +893,9 @@ class Monitor:
                 await asyncio.sleep(self.settings.analysis_interval_s)
         finally:
             self.stopping = True
+            if candace_task:
+                candace_task.cancel()
+                await asyncio.gather(candace_task, return_exceptions=True)
             if far_task:
                 far_task.cancel()
                 await asyncio.gather(far_task, return_exceptions=True)

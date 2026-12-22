@@ -19,13 +19,14 @@ from .records import (
     UPPER_BOUND,
     VERY_SHALLOW,
     depth_label,
+    is_mechanism_label,
     depth_unresolved_reason,
     finite,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 TZ = ZoneInfo("Asia/Taipei")
-REPORT_STYLE_VERSION = "30"
+REPORT_STYLE_VERSION = "32"
 CMT_REPORT_MARKER = "-regional-cmt-"
 REPORT_SIZE = (1440, 1140)
 _CIRCLE_ANTIALIAS = 4
@@ -46,6 +47,8 @@ def depth_display(event):
     depth = event.get("depth_km")
     if label == VERY_SHALLOW:
         return f"{label} · 最佳擬合 {max(depth, 0.0):.1f} km" if finite(depth) else label
+    if is_mechanism_label(label):
+        return f"{label} · 震源機制矩心深度"
     if label.startswith(APPROXIMATE):
         low, high = event["depth_range_km"]
         return f"{label} · 最佳擬合 {depth:.1f} km（{max(low, 0):g}–{high:g} km）"
@@ -133,11 +136,22 @@ def moment_magnitude(event, approved_cmt=None, research=None):
     """
     mwp = next((m for m in event.get("magnitudes") or [] if m.get("type") == "Mwp"), {})
     if finite(mwp.get("value")):
-        return "Mwp", mwp["value"], mwp.get("count", 0), (
-            "可能飽和" if mwp.get("saturation_risk") else None
+        return (
+            "Mwp",
+            mwp["value"],
+            mwp.get("count", 0),
+            ("可能飽和" if mwp.get("saturation_risk") else None),
         )
     cmt = approved_cmt if (approved_cmt or {}).get("status") == "experimental" else None
-    for row, note in ((cmt, "區域 CMT（實驗）"), (research, "研究解（未核准）")):
+    research_note = "研究解（未核准）"
+    if research and research.get("magnitude_only") and research.get("id") == "regional_aqua":
+        research_note = "AQUA 試算・未核准"
+    if research and research.get("release_eligible"):
+        from .mechanism_plot import public_mechanism
+
+        if public_mechanism(event, approved_cmt, research)[0] == research["id"]:
+            research_note = "代表機制 CAP"
+    for row, note in ((cmt, "區域 CMT（實驗）"), (research, research_note)):
         if row and finite(row.get("mw")):
             return "Mw", row["mw"], row.get("station_count") or 0, note
     return "Mwp", None, mwp.get("count", 0), "資料不足"
@@ -145,7 +159,7 @@ def moment_magnitude(event, approved_cmt=None, research=None):
 
 def research_tag(research):
     """Short filename tag of an automatic research pick, so a new pick re-renders the map."""
-    if not research or research.get("tensor_ned_nm") is None:
+    if not research or (research.get("tensor_ned_nm") is None and not research.get("magnitude_only")):
         return ""
     import hashlib
     import json
@@ -475,8 +489,11 @@ def render_map(
         d.text((30, 140), local_time(event["origin"]), font=font(21), fill=COLORS["text"])
         ml = next((m for m in event.get("magnitudes", []) if m["type"] == "ML"), {})
         ml_note = (
-            "資料不足" if ml.get("value") is None
-            else "可能飽和" if ml.get("saturation_risk") else None
+            "資料不足"
+            if ml.get("value") is None
+            else "可能飽和"
+            if ml.get("saturation_risk")
+            else None
         )
         boxes = (
             (("ML", ml.get("value"), ml.get("count", 0), ml_note), 15, COLORS["accent"]),
@@ -566,7 +583,9 @@ def render_map(
         d.text((x + 24, y), label, font=font(20), fill=COLORS["text"], anchor="lm")
     from .mechanism_plot import draw_footer
 
-    draw_footer(img, event, font, COLORS, ROOT, approved_cmt=approved_cmt, research=research)
+    # An optional offline Mw trial never supplies the mechanism or centroid.
+    footer_pick = None if research and research.get("magnitude_only") else research
+    draw_footer(img, event, font, COLORS, ROOT, approved_cmt=approved_cmt, research=footer_pick)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     save_image(img, target)

@@ -16,6 +16,13 @@ STATION_LIMIT = 20
 # GDMS HN accelerometers fill sites without a usable broadband record, for
 # example near a moderate event where the broadband sensor clips.
 CHANNELS = ("BH", "HH", "HN")
+# CAP rotates to Z/R/T, so a site with no vertical and only one horizontal has
+# nothing to fit. With per-channel gating up to a third of the STATION_LIMIT
+# slots went to such sites (2026-12-19); the coverage trial drops them before selection.
+REQUIRE_ROTATABLE = False
+# Gating the two horizontals on their combined SNR was neutral to slightly worse
+# on the 57-case replay (Kagan <=30 deg 44 -> 43), so it stays off.
+PAIR_HORIZONTALS = False
 
 
 def rotate(site, data, mask):
@@ -43,14 +50,17 @@ def rotate(site, data, mask):
 
 def prepare_cap(event, inputs, profile, *, station_limit=STATION_LIMIT):
     """Return stations, {"pnl","surface"} data and masks, and an audit record."""
+    coverage = profile.get("coverage", False)
     sites, surface, surface_mask, audit = prepare_components(
         event,
         inputs,
         profile["surface"],
         "DISP",
-        station_limit=station_limit,
+        station_limit=10000 if coverage else station_limit,
         distance_km=profile["distance_km"],
         channels=CHANNELS,
+        pair_horizontals=PAIR_HORIZONTALS,
+        require_rotatable=REQUIRE_ROTATABLE or coverage,
     )
     pnl_sites, pnl, pnl_mask, _ = prepare_components(
         event,
@@ -60,6 +70,8 @@ def prepare_cap(event, inputs, profile, *, station_limit=STATION_LIMIT):
         station_limit=10 * station_limit,
         distance_km=profile["distance_km"],
         channels=CHANNELS,
+        pair_horizontals=PAIR_HORIZONTALS,
+        require_rotatable=REQUIRE_ROTATABLE or coverage,
     )
     by_source = {site["source_id"]: i for i, site in enumerate(pnl_sites)}
     location = (event["lat"], event["lon"])
@@ -91,6 +103,25 @@ def prepare_cap(event, inputs, profile, *, station_limit=STATION_LIMIT):
             }
             | dict(radial_azimuth=radial, windows=windows)
         )
+    if coverage:
+        valid = [
+            i
+            for i, site in enumerate(stations)
+            if any(
+                masks["surface" if phase != "pnl" else "pnl"][i, axes, lo:hi].any()
+                for phase, (lo, hi) in site["windows"].items()
+                for axes in [slice(0, 2) if phase != "love" else slice(2, 3)]
+            )
+        ]
+        chosen = coverage_indices(sites, valid, station_limit)
+        audit["coverage"] = dict(
+            available=len(sites),
+            usable=len(valid),
+            selected=[sites[i]["source_id"] for i in chosen],
+        )
+        stations = [stations[i] for i in chosen]
+        for band in data:
+            data[band], masks[band] = data[band][chosen], masks[band][chosen]
     audit = dict(
         audit,
         profile=profile["name"],
@@ -99,3 +130,29 @@ def prepare_cap(event, inputs, profile, *, station_limit=STATION_LIMIT):
         instruments=sorted({site["instrument"] for site in stations}),
     )
     return stations, data, masks, audit
+
+
+def coverage_indices(sites, usable, limit):
+    """Prefer wide angular separation, breaking ties by measurement quality."""
+    remaining = list(usable)
+    selected = []
+    while remaining and len(selected) < limit:
+
+        def score(i):
+            site = sites[i]
+            separation = min(
+                (abs((site["azimuth"] - sites[j]["azimuth"] + 180) % 360 - 180) for j in selected),
+                default=180,
+            )
+            return (
+                int(separation // 10),
+                len(site["components"]),
+                min(site["snr"], 30),
+                -site["distance_km"],
+                site["id"],
+            )
+
+        best = max(remaining, key=score)
+        selected.append(best)
+        remaining.remove(best)
+    return selected

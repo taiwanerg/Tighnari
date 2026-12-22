@@ -1,10 +1,14 @@
 export const $ = (id) => document.getElementById(id);
 export const fmt = (v, n = 1) => (Number.isFinite(v) ? v.toFixed(n) : "—");
-// The server decides the depth label ("12.3 km", "約 4 km", "很淺", "< 20 km" or "不明") and sends it as
-// depth_display: a depth is shown only when a station is near enough to resolve it.
+// The server decides the depth label ("12.3 km", "約 4 km", "很淺", "< 20 km", "約 19 km（機制解）" or
+// "不明") and sends it as depth_display: a depth is shown only when a station is near enough to
+// resolve it, or, failing that, when a public CAP mechanism bounds its centroid depth.
 export const VERY_SHALLOW = "很淺";
 const UNKNOWN_DEPTH = "不明";
-const isApproximate = (label) => typeof label === "string" && label.startsWith("約 ");
+const MECHANISM_SUFFIX = "（機制解）";
+const isMechanism = (label) => typeof label === "string" && label.endsWith(MECHANISM_SUFFIX);
+const isApproximate = (label) =>
+  typeof label === "string" && label.startsWith("約 ") && !isMechanism(label);
 const isUpperBound = (label) => typeof label === "string" && label.startsWith("< ");
 const isResolved = (e) =>
   typeof e?.depth_display === "string" && e.depth_display.endsWith(" km") &&
@@ -24,6 +28,10 @@ export function depthDetailText(e, digits = 1) {
   const label = depthText(e, digits);
   const best = Number.isFinite(e?.depth_km) ? `最佳擬合 ${fmt(Math.max(e.depth_km, 0), digits)} km` : "";
   if (label === VERY_SHALLOW) return best ? `${label} · ${best}` : label;
+  if (isMechanism(label)) {
+    const why = e?.depth_note || "定位深度約束不足";
+    return `${label} · 震源機制矩心深度（${why}）`;
+  }
   if (isApproximate(label)) {
     const range = e?.depth_range_km;
     const span = Array.isArray(range) ? `（${Math.max(range[0], 0)}–${range[1]} km）` : "";

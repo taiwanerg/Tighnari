@@ -1,5 +1,5 @@
-import { $, node, time, fmt, magnitude, depthText } from './common.js?v=20261216-depth-bound';
-import { jobLines, mechanismCard, selectionSummary } from './mechanisms.js?v=20261216-depth-bound';
+import { $, node, time, fmt, magnitude, depthText } from './common.js?v=20261221-depth-mechanism';
+import { jobLines, mechanismCard, selectionSummary } from './mechanisms.js?v=20261221-aqua-fallback';
 let csrf = '', offset = 0, selected = null, requestVersion = 0, csrfWidget = null, bridgeFrame = null, bridgeToken = '', busy = false;
 let detailVersion = 0, mechanismRequest = null, displayedMechanisms = null, view = 'events', pane = 'pane-review';
 const size = 30, labels = {pending:'待確認', automatic:'', confirmed:'已人工確認'};
@@ -67,11 +67,12 @@ async function loginLog() {
 }
 
 // ---- event list ----
-function tags(review) {
+function tags(review, cwaMatched = false) {
   const out = node('div', {class:'tags'});
   if (labels[review.status]) out.append(node('span', {class:'hoshi-tag ' + review.status}, labels[review.status]));
   if (review.error) out.append(node('span', {class:'hoshi-tag error'}, '錯誤事件'));
   if (review.deleted) out.append(node('span', {class:'hoshi-tag'}, '已刪除'));
+  if (cwaMatched) out.append(node('span', {class:'hoshi-tag cwa'}, '已匹配 CWA 報告'));
   if (review.expire_details) out.append(node('span', {class:'hoshi-tag'}, '30 天後精簡'));
   if (review.magnitude_override !== null && review.magnitude_override !== undefined) out.append(node('span', {class:'hoshi-tag'}, '人工 ML'));
   return out;
@@ -92,7 +93,7 @@ function eventRow(event) {
   const detail = node('button', {type:'button', class:'hoshi-event' + (selected?.id === event.id ? ' selected' : ''), 'data-event-id':event.id});
   const line = node('span', {class:'hoshi-event-line'});
   line.append(node('strong', {}, place), node('span', {class:'ml'}, 'ML ' + fmt(magnitude(event))));
-  detail.append(line, node('small', {}, time(event.origin) + ' · r' + event.revision), tags(event.review));
+  detail.append(line, node('small', {}, time(event.origin) + ' · r' + event.revision), tags(event.review, event.cwa_matched));
   detail.onclick = () => openEvent(event.id).catch(fail);
   row.append(detail);
   if (!event.review.deleted) {
@@ -126,7 +127,7 @@ function renderMechanisms(eid, data) {
   badge('subtab-mechanism', '機制', data.candidates.length);
   $('mechanism-research-state').textContent = selectionSummary(data) + ' · 後台診斷';
   const imageBase = '/hoshi/api/events/' + encodeURIComponent(eid) + '/mechanisms/';
-  $('mechanism-research-candidates').replaceChildren(...jobLines(data), ...data.candidates.map(row => mechanismCard(row, imageBase)));
+  $('mechanism-research-candidates').replaceChildren(...jobLines(data), ...data.candidates.map(row => mechanismCard(row, imageBase, data.selection)));
 }
 async function loadMechanisms() {
   if (!selected || mechanismRequest || document.hidden) return;

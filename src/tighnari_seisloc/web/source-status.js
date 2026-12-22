@@ -1,4 +1,4 @@
-import { node, time } from "./common.js?v=20261216-depth-bound";
+import { node, time } from "./common.js?v=20261221-depth-mechanism";
 
 const stages = {
   idle: "等待符合條件的事件",
@@ -64,6 +64,7 @@ export function sourceStatus(name, s, now = Date.now() / 1000) {
   }[name] || name));
   const badge = name === "gdms" && queue
     ? `${queue.waiting} 筆排隊`
+    : ["cwa_reports", "twerg_dyfi"].includes(name) ? (s.state === "error" ? "連線異常" : "正常連線")
     : Number.isFinite(count) ? `${count} 站` : background ? "背景分析" : "站數待確認";
   row.append(node("span", { class: "source-count" }, badge));
   const phase = s.state === "retry" && s.error === "GDMS 已排入下載佇列，等待取件"
@@ -104,5 +105,22 @@ export function sourceStatus(name, s, now = Date.now() / 1000) {
     detail(s.retry_at > now ? `預定重試：${time(s.retry_at)}` : "等待下次輪詢重試");
   }
   if (background && Number.isFinite(s.updated)) detail(`狀態更新：${time(s.updated)}`);
+  return row;
+}
+
+export function candaceStatus(candace) {
+  const row = node("div", { class: "source-status" });
+  row.append(node("strong", {}, "Candace 遠震監測"));
+  const auto = candace.auto;
+  if (candace.state === "error" || !auto) {
+    row.append(node("span", { class: "source-count" }, "暫停"));
+    row.append(node("span", { class: "source-state" }, "暫時無法計算"));
+    return row;
+  }
+  row.append(node("span", { class: "source-count" }, auto.feeds_ready ? "自動覆核" : "暫停取消"));
+  row.append(node("span", { class: "source-state" }, auto.feeds_ready ? "自動覆核中" : "等待完整目錄，暫停取消"));
+  const daily = auto.last_24h || {};
+  row.append(node("span", { class: "source-detail" },
+    `近 24 小時取消 ${daily.cancel || 0} 起 · 後續匹配氣象署 ${daily.late_cwa || 0} 起`));
   return row;
 }

@@ -25,9 +25,11 @@ def stream_signature(stream, inventory):
 class LiveCalibration:
     """Reuse unchanged stations while other stations deliver new packets."""
 
-    def __init__(self):
+    def __init__(self, qc=False, teleseismic_qc=False):
         self.cache = {}
         self.rules = None
+        self.qc = qc
+        self.teleseismic_qc = teleseismic_qc
 
     def update(self, sources):
         records, errors, active = [], [], set()
@@ -44,7 +46,9 @@ class LiveCalibration:
                 signature = stream_signature(group, inventory)
                 cached = self.cache.get(key)
                 if cached is None or cached[0] != signature:
-                    rows, bad = calibrated_records(group, inventory, provider)
+                    rows, bad = calibrated_records(
+                        group, inventory, provider, qc=self.qc, teleseismic_qc=self.teleseismic_qc
+                    )
                     for record in rows:
                         record.metadata["wave_version"] = signature.hex()
                     cached = (signature, rows, bad)

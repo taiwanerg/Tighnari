@@ -10,8 +10,8 @@ import { reviewLabel,
   map,
   drawWave,
   waveAmplitude,
-} from "./common.js?v=20261216-depth-bound";
-import { sourceStatus } from "./source-status.js?v=20261216-depth-bound";
+} from "./common.js?v=20261221-depth-mechanism";
+import { sourceStatus, candaceStatus } from "./source-status.js?v=20261221-candace-status";
 let state = null,
   events = [],
   offset = 0,
@@ -387,14 +387,27 @@ stream.onmessage = (message) => {
         ? `${picking.neural_stations} 站可辨識 P/S · 虛線 P? / S? 為尚未定位採用的候選`
         : "等待相位辨識資料";
     $("picker-status").title = Object.entries(picking?.methods || {}).map(([method, n]) => `${method}: ${n} 站`).join("\n");
+    const advisory = $("teleseismic-status");
+    const notes = (state.teleseismic_qc || []).map(row =>
+      "疑似遠震長週期干擾（" + row.stations.length + " 站，保留波形）");
+    if (state.candace?.source) {
+      const matches = new Set(state.candace.comparisons.filter(row => row.consistent).map(row => row.event_id)).size;
+      notes.push("Candace 偵測 " + state.candace.sources.length + " 個來源 · 主要來源 " + state.candace.source.stations.length + " 個遠站" +
+        (state.candace.catalogue_id ? " · 目錄相符" : " · 目錄未確認") +
+        " · 台灣平面波相符 " + matches + " 起");
+    }
+    if (state.catalogue_status?.state === "error") notes.push("遠震目錄暫時無法更新");
+    advisory.hidden = !notes.length;
+    advisory.textContent = notes.join(" · ");
+    advisory.title = (state.teleseismic_qc || []).map(row => row.source + "　" + row.stations.join("、")).join("\n");
     const sources = Object.entries(state.sources || {});
     if (state.error || !sources.length) {
       $("pipeline-state").textContent =
         state.error || "離線模式，不接收即時資料。";
     } else {
-      $("pipeline-state").replaceChildren(
-        ...sources.map(([name, s]) => sourceStatus(name, s, state.now)),
-      );
+      const rows = sources.map(([name, s]) => sourceStatus(name, s, state.now));
+      if (state.candace?.auto || state.candace?.state === "error") rows.push(candaceStatus(state.candace));
+      $("pipeline-state").replaceChildren(...rows);
     }
     available = state.stations;
     const version = JSON.stringify(

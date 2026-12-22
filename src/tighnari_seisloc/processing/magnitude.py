@@ -12,6 +12,20 @@ from scipy.integrate import cumulative_trapezoid
 from ..legacy.location import distance
 
 WOOD_ANDERSON_GAIN = 6800
+# Fallback for small events (TIGHNARI_ML_HIGHPASS_FALLBACK, default off). The unfiltered WA
+# trace of broadband BH/HH sites is dominated by 0.2-0.3 Hz microseism in winter, so an
+# ML 1.5-2.5 quake 25-65 km away fails the SNR gate (S peak about equal to the noise peak).
+# A 1 Hz high-pass leaves the 2-10 Hz signal of such events (WA peaks near 0.3-0.7 s)
+# nearly untouched but reads 0.05-0.2 low on M3.5-4.5 events (host archives 2026-12-21),
+# so it runs only when the unfiltered measurement finds fewer than three sites.
+HIGHPASS_FALLBACK = False
+HIGHPASS_HZ = 1.0
+
+
+def configure(*, highpass_fallback=False):
+    """Process-wide switch (TIGHNARI_ML_HIGHPASS_FALLBACK)."""
+    global HIGHPASS_FALLBACK
+    HIGHPASS_FALLBACK = bool(highpass_fallback)
 
 
 def shin_log_a0(epicentral_km, depth_km):
@@ -24,6 +38,32 @@ def shin_log_a0(epicentral_km, depth_km):
 
 
 def taiwan_ml(records, event, model, corrections=None):
+    result = _taiwan_ml(records, event, model, corrections)
+    if result["value"] is not None or not HIGHPASS_FALLBACK or not records:
+        return result
+    filtered = _taiwan_ml(records, event, model, corrections, highpass_hz=HIGHPASS_HZ)
+    if filtered["value"] is None:
+        return result
+    filtered.update(
+        method=f"{filtered['method']}/HP{HIGHPASS_HZ:g}Hz-fallback",
+        highpass_hz=HIGHPASS_HZ,
+        unfiltered_count=result["count"],
+    )
+    return filtered
+
+
+def _impulsive_peak(trace, peak, rate):
+    """Check the high-passed velocity before WA ringing can disguise a spike."""
+    # Search around the WA peak, including the velocity pulse that preceded it.
+    radius = max(1, round(0.5 * rate))
+    segment = trace[max(0, peak - radius) : peak + radius + 1]
+    power = np.square(segment.astype(float))
+    width = max(1, round(0.04 * rate))
+    energy = power.sum()
+    return energy > 0 and np.convolve(power, np.ones(width), "valid").max() > 0.8 * energy
+
+
+def _taiwan_ml(records, event, model, corrections=None, highpass_hz=None):
     from obspy.signal.invsim import WOODANDERSON, simulate_seismometer
 
     corrections = corrections or {}
@@ -64,8 +104,16 @@ def taiwan_ml(records, event, model, corrections=None):
             amps = []
             snrs = []
             for axis in (1, 2):
-                wa = simulate_seismometer(record.velocity[:, axis], record.rate, paz_simulate=paz)
-                amp = float(np.max(np.abs(wa[lo:hi]))) * 1000
+                trace = record.velocity[:, axis]
+                if highpass_hz:
+                    sos = butter(4, highpass_hz, "highpass", fs=record.rate, output="sos")
+                    trace = sosfiltfilt(sos, trace)
+                wa = simulate_seismometer(trace, record.rate, paz_simulate=paz)
+                peak = lo + int(np.argmax(np.abs(wa[lo:hi])))
+                if highpass_hz and _impulsive_peak(trace, peak, record.rate):
+                    row["reason"] = "impulsive-horizontal-peak"
+                    break
+                amp = float(abs(wa[peak])) * 1000
                 # Noise is measured immediately before predicted P, not at an arbitrary file edge.
                 p = event["origin"] + float(model.times(event["depth_km"], delta, "P"))
                 ni = int((p - record.start - 3) * record.rate)
@@ -77,6 +125,9 @@ def taiwan_ml(records, event, model, corrections=None):
                 )
                 snrs.append(amp / max(noise, 1e-12))
                 amps.append(amp)
+            if row["reason"]:
+                rows.append(row)
+                continue
             if min(snrs) < 4 or min(amps) <= 0:
                 row["reason"] = "low-horizontal-SNR"
             else:
@@ -99,7 +150,7 @@ def taiwan_ml(records, event, model, corrections=None):
     # window or clipped primary must not suppress a usable co-located sensor.
     candidates.sort(
         key=lambda item: (
-            {"HH": 4, "BH": 3, "EH": 2, "HN": 1}.get(item[0].family, 0),
+            {"HH": 4, "BH": 3, "EH": 2, "SH": 2, "HN": 1}.get(item[0].family, 0),
             item[1]["snr"],
         ),
         reverse=True,
@@ -113,7 +164,10 @@ def taiwan_ml(records, event, model, corrections=None):
     # Surface S-13 short-period sites read ~0.8 ML above the borehole HH and
     # vault BH sites this WA gain is calibrated against (and above CWA ML), and
     # no station corrections exist for them yet. Use them only to reach three sites.
-    short_period = [row for record, row in candidates if row["accepted"] and record.family == "EH"]
+    # SH sites (JP.JMJ2) are uncalibrated against CWA ML, so they get the same rule.
+    short_period = [
+        row for record, row in candidates if row["accepted"] and record.family in ("EH", "SH")
+    ]
     broadband = sum(
         1 for record, row in candidates if row["accepted"] and record.family in ("HH", "BH")
     )

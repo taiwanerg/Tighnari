@@ -1,12 +1,22 @@
 """Transactional event history and notification state, using standard-library SQLite."""
 
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
 import uuid
-from .review import ReviewStoreMixin, automatic_event, review_of, visible_sql, with_review
+from .review import (
+    ReviewStoreMixin,
+    automatic_event,
+    preserve_normal_ml,
+    review_of,
+    visible_sql,
+    with_review,
+)
 from .records import depth_fields
+
+log = logging.getLogger(__name__)
 
 
 # Keep the legacy SQL semantics, including fallback to explicitly typed ML.
@@ -19,7 +29,20 @@ ML_SQL = """typeof(coalesce(
 )) IN ('integer', 'real')"""
 
 
+# Automatic duplicate merge (DUPLICATE_MERGE): two live events whose adopted
+# arrivals are this much the same are one earthquake. Host data 2026-12-18: the
+# 8 located duplicate pairs reached 0.93-1.00 on 5-62 sites; the next closest
+# pair within 30 s/100 km reached 0.86, and most shared no arrival at all.
+DUPLICATE_OVERLAP = 0.9
+DUPLICATE_MIN_SITES = 5
+
+
 class EventStore(ReviewStoreMixin):
+    duplicate_merge = False
+    candace_auto = False
+    # Called with each event put() saved, after its transaction has committed.
+    after_put = None
+
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +94,12 @@ class EventStore(ReviewStoreMixin):
                     "(SELECT id FROM events WHERE status='cancelled' OR "
                     "coalesce(json_extract(payload,'$.review.error'),0)=1)"
                 )
+        from .cwa_reports import SCHEMA as CWA_SCHEMA
+        from .twerg_dyfi import SCHEMA as DYFI_SCHEMA
+
+        with self.connect() as db:
+            db.executescript(CWA_SCHEMA)
+            db.executescript(DYFI_SCHEMA)
         self._migrate_summaries()
 
     def _migrate_summaries(self):
@@ -95,11 +124,12 @@ class EventStore(ReviewStoreMixin):
             ).fetchone()
             # Bump when depth_fields or summary() changes: stored labels are rebuilt.
             # 3: upper-bound depth labels ("< 20 km"), 2026-12-16.
-            if version is None or version[0] != "3":
+            # 4: mechanism centroid depth for unresolved depths, 2026-12-21.
+            if version is None or version[0] != "4":
                 db.execute("DELETE FROM event_summaries")
                 for row in db.execute("SELECT payload FROM events ORDER BY rowid"):
                     self.update_summary(db, json.loads(row[0]))
-                db.execute("INSERT OR REPLACE INTO metadata VALUES ('event_summaries_version','3')")
+                db.execute("INSERT OR REPLACE INTO metadata VALUES ('event_summaries_version','4')")
 
     def update_summary(self, db, event):
         """Update the public projection inside the caller's event write transaction."""
@@ -119,6 +149,46 @@ class EventStore(ReviewStoreMixin):
         return db
 
     def put(self, event, mode="live", event_id=None, *, expected_revision=None, notify=True):
+        saved = self._put(
+            event, mode, event_id, expected_revision=expected_revision, notify=notify
+        )
+        if saved is not None and self.after_put is not None:
+            try:
+                self.after_put(saved)
+            except Exception:
+                # A derived field must never cost the saved event.
+                log.exception("after_put failed for %s", saved.get("id"))
+        return saved
+
+    def set_mechanism_depth(self, event_id, revision, depth):
+        """Store the public mechanism's centroid depth on ``revision`` without a new revision.
+
+        ``depth`` None removes it. Returns True when the stored value changed.
+        """
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT revision,payload FROM events WHERE id=?", (event_id,)
+            ).fetchone()
+            if row is None or row["revision"] != revision:
+                return False
+            event = json.loads(row["payload"])
+            if event.get("summary_only") or event.get("mechanism_depth_km") == depth:
+                return False
+            if depth is None:
+                event.pop("mechanism_depth_km", None)
+            else:
+                event["mechanism_depth_km"] = depth
+            payload = json.dumps(event, ensure_ascii=False, allow_nan=False)
+            db.execute("UPDATE events SET payload=? WHERE id=?", (payload, event_id))
+            db.execute(
+                "UPDATE revisions SET payload=? WHERE event_id=? AND revision=?",
+                (payload, event_id, revision),
+            )
+            self.update_summary(db, event)
+        return True
+
+    def _put(self, event, mode, event_id, *, expected_revision, notify):
         event = automatic_event(event)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -155,6 +225,8 @@ class EventStore(ReviewStoreMixin):
                 and previous["status"] == "located"
                 and event.get("status") != "located"
             ):
+                if self.candace_auto:
+                    return None  # Keep the last location until Candace can cross-check it.
                 return self._cancel_teleseismic(
                     db, event_id, json.loads(previous["payload"]), event
                 )
@@ -163,6 +235,7 @@ class EventStore(ReviewStoreMixin):
             prior = json.loads(previous["payload"]) if previous else {}
             if review_of(prior)["deleted"]:
                 return None
+            preserve_normal_ml(event, prior)
             if prior.get("review"):
                 event = with_review(event, prior["review"])
             prior_cmt = prior.get("regional_cmt")
@@ -202,7 +275,83 @@ class EventStore(ReviewStoreMixin):
             self.update_summary(db, event)
             db.execute("INSERT INTO revisions VALUES (?,?,?)", (event_id, revision, payload))
             db.execute("INSERT OR IGNORE INTO deliveries(event_id) VALUES (?)", (event_id,))
+            if mode == "live" and self.duplicate_merge:
+                merged = self._merge_duplicates(db, event)
+                if merged is not None and merged["id"] == event_id:
+                    return merged
         return event
+
+    def _first_saved(self, db, event_id):
+        row = db.execute(
+            "SELECT payload FROM revisions WHERE event_id=? ORDER BY revision LIMIT 1", (event_id,)
+        ).fetchone()
+        return json.loads(row["payload"]).get("saved_at", float("inf")) if row else float("inf")
+
+    def _merge_duplicates(self, db, event):
+        """Cancel the later of two live copies of one earthquake (DUPLICATE_MERGE).
+
+        Two early hypotheses of one quake can be saved seconds apart with too few
+        shared arrivals to match; later revisions (live, GDMS) make them the same
+        event, and nothing re-checked. The copy a reviewer confirmed, else a located
+        one over a candidate, else the one first saved stays; the other is cancelled
+        like a teleseismic withdrawal, so its Discord report is edited instead of
+        left standing.
+        """
+        from ..processing.event_identity import arrival_overlap
+
+        if event.get("status") not in ("located", "candidate"):
+            return None
+        rows = db.execute(
+            "SELECT id,payload FROM events WHERE mode='live' AND id<>? AND abs(origin-?)<20 "
+            "AND status IN ('located','candidate')",
+            (event["id"], event["origin"]),
+        ).fetchall()
+        for row in rows:
+            other = json.loads(row["payload"])
+            if review_of(other)["deleted"] or review_of(other)["error"]:
+                continue
+            shared = arrival_overlap(event, other)
+            if shared["fraction"] < DUPLICATE_OVERLAP or shared["sites"] < DUPLICATE_MIN_SITES:
+                continue
+            ranked = sorted(
+                (event, other),
+                key=lambda e: (
+                    review_of(e)["status"] != "confirmed",
+                    e.get("status") != "located",
+                    self._first_saved(db, e["id"]),
+                    e["id"],
+                ),
+            )
+            keep, drop = ranked
+            if review_of(drop)["status"] == "confirmed":
+                return None  # both confirmed by a reviewer: leave them alone
+            return self._write_cancellation(
+                db,
+                drop["id"],
+                drop,
+                reason="duplicate",
+                text=f"與事件 {keep['id'][:8]}（{keep.get('place') or '同一地震'}）重複，已合併",
+                evidence=dict(kept=keep["id"], **shared),
+                action="auto-merge",
+            )
+        return None
+
+    def cancel_event(self, event_id, *, reason, text, evidence, action):
+        """Cancel a live event automatically unless a reviewer already decided on it."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT status,payload FROM events WHERE id=? AND mode='live'", (event_id,)
+            ).fetchone()
+            if row is None or row["status"] == "cancelled":
+                return None
+            prior = json.loads(row["payload"])
+            review = review_of(prior)
+            if review["deleted"] or review["status"] == "confirmed":
+                return None
+            return self._write_cancellation(
+                db, event_id, prior, reason=reason, text=text, evidence=evidence, action=action
+            )
 
     def _cancel_teleseismic(self, db, event_id, prior, event):
         """Withdraw a published located event that the new arrivals show was teleseismic.
@@ -222,24 +371,33 @@ class EventStore(ReviewStoreMixin):
             or not supports_cancellation(prior, event)
         ):
             return None
+        return self._write_cancellation(
+            db,
+            event_id,
+            prior,
+            reason="suspected-teleseismic",
+            text=event["quality_reasons"][0],
+            evidence=event["wavefront"],
+            action="auto-cancel",
+        )
+
+    def _write_cancellation(self, db, event_id, prior, *, reason, text, evidence, action):
+        """Store a cancelled revision of a live event inside the caller's transaction."""
+        review = review_of(prior)
         now = time.time()
         cancelled = automatic_event(prior)
+        quality = {"duplicate": "取消：重複事件"}.get(reason, "取消：疑似遠地地震")
         cancelled.update(
             status="cancelled",
             revision=prior["revision"] + 1,
             saved_at=now,
-            quality="取消：疑似遠地地震",
-            cancellation=dict(
-                reason="suspected-teleseismic",
-                cancelled_at=now,
-                text=event["quality_reasons"][0],
-                evidence=event["wavefront"],
-            ),
+            quality=quality,
+            cancellation=dict(reason=reason, cancelled_at=now, text=text, evidence=evidence),
         )
         # Hidden like an error event; the outbox edits the Discord report.
         review.update(
             error=True,
-            comment=review["comment"] or "自動取消：" + event["quality_reasons"][0],
+            comment=review["comment"] or "自動取消：" + text,
             version=review["version"] + 1,
             updated_at=now,
         )
@@ -259,8 +417,8 @@ class EventStore(ReviewStoreMixin):
             (
                 event_id,
                 now,
-                "auto-cancel",
-                cancelled["cancellation"]["text"],
+                action,
+                text,
                 json.dumps(review_of(prior), ensure_ascii=False),
                 json.dumps(review, ensure_ascii=False),
             ),
@@ -391,7 +549,7 @@ class EventStore(ReviewStoreMixin):
         "magnitude_method",
     )
     # Inputs of depth_fields besides SUMMARY_KEYS; residuals only matter for old events.
-    _DEPTH_KEYS = ("depth_range_km", "near_solution", "nearest_station_km")
+    _DEPTH_KEYS = ("depth_range_km", "near_solution", "nearest_station_km", "mechanism_depth_km")
 
     @classmethod
     def summary(cls, event):

@@ -31,11 +31,172 @@ def beachball(tensor, size=130):
     image = Image.fromarray(pixels)
     draw = ImageDraw.Draw(image)
     draw.ellipse((aa, aa, n - aa - 1, n - aa - 1), outline="#070c0e", width=aa * 2)
+    if size >= 100:
+        _draw_axes(draw, tensor, n, aa)
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def mechanism_image(event, path):
+# Bare P/T letters on their axes: the letter is the marker, so no badge or dot.
+AXIS_LETTER = 0.15  # of the ball diameter
+# A near-horizontal axis plots on the rim; its letter is pulled in to stay whole.
+AXIS_RIM = 0.84
+AXIS_INK = "#0c1214"
+
+
+def _draw_axes(draw, tensor, n, aa):
+    """Project the extreme principal axes into the same lower equal-area hemisphere.
+
+    P sits in a dilatational (white) quadrant and T in a compressional (red) one, so
+    P is dark ink and T white, each with a halo in the other colour for the rare
+    axis that lands on a nodal line.
+    """
+    from .reporting import font
+
+    values, axes = np.linalg.eigh(tensor)
+    if min(np.diff(values)) <= 1e-8 * max(abs(values)):
+        return
+    limit = (n / 2 - aa) * AXIS_RIM
+    face = font(round(n * AXIS_LETTER))
+    for index, label in ((0, "P"), (2, "T")):
+        axis = axes[:, index]
+        north, east, down = axis if axis[2] >= 0 else -axis
+        scale = (n / 2 - aa) / np.sqrt(1 + down)
+        x, y = east * scale, -north * scale
+        if (distance := np.hypot(x, y)) > limit:
+            x, y = x * limit / distance, y * limit / distance
+        fill, halo = (AXIS_INK, "white") if label == "P" else ("white", AXIS_INK)
+        draw.text(
+            (n / 2 + x, n / 2 + y),
+            label,
+            font=face,
+            anchor="mm",
+            fill=fill,
+            stroke_width=round(aa * 1.2),
+            stroke_fill=halo,
+        )
+
+
+def _plot_observations(draw, fm, cx, cy, radius_limit):
+    if fm.get("status") != "stale":
+        for obs in fm.get("observations", []):
+            az, theta = np.deg2rad([obs["azimuth"], obs["takeoff"]])
+            if theta > np.pi / 2:
+                theta, az = np.pi - theta, az + np.pi
+            radius = radius_limit * np.sqrt(2) * np.sin(theta / 2)
+            x, y = cx + radius * np.sin(az), cy - radius * np.cos(az)
+            draw.ellipse(
+                (x - 4, y - 4, x + 4, y + 4),
+                fill="black" if obs["polarity"] > 0 else "white",
+                outline="#888888",
+            )
+
+
+def _comparison(event, research, approved_cmt, font, local_time):
+    fm = event.get("focal_mechanism") or {}
+    solved = fm.get("status") == "experimental"
+    if solved:
+        primary = _plane_lines(fm.get("nodal_planes") or [fm["plane"]])
+        rows = [
+            "走向 / 傾角 / 滑移角",
+            *(f"NP{i}   {plane}" for i, plane in enumerate(primary, 1)),
+            f"極性不符 {fm['misfit']:.0%}",
+            f"近最佳解分散 {fm['tensor_spread_deg']:.0f}°",
+        ]
+    else:
+        rows = [STATUSES.get(fm.get("status"), "尚無初動解")]
+        rows.extend(REASONS.get(r, r) for r in fm.get("reasons", []))
+
+    footer = 442 + 38 * max(0, len(rows) - 5)
+    image = Image.new("RGB", (1200, footer + 238), "#10191b")
+    draw = ImageDraw.Draw(image)
+    method, conflict = public_mechanism(event, approved_cmt, research)
+    ink, muted, mint, gold = "#edf5f5", "#aac1c2", "#8edbc3", "#efc184"
+
+    def line(x, y, value, size=22, color=ink, width=306):
+        _fit_text(draw, (x, y), value, size, color, width, font)
+
+    line(30, 44, "震源機制比較", 32, mint)
+    draw.text(
+        (1170, 44), local_time(event["origin"]) + " UTC+8", font=font(22), fill=muted, anchor="rm"
+    )
+    for y in (84, footer):
+        draw.line((30, y, 1170, y), fill="#34494d", width=2)
+    draw.line((600, 110, 600, footer - 24), fill="#34494d", width=2)
+    line(30, 130, "P 波初動｜雙力偶 DC", 26, ink, 540)
+    name = RESEARCH_NAMES.get(research["id"].split(":")[0], research["id"])
+    line(630, 130, "研究首選｜" + name, 26, mint, 540)
+    for x, tensor in ((30, fm["tensor_ned"] if solved else None), (630, research["tensor_ned_nm"])):
+        draw.text((x + 114, 173), "N", font=font(17), fill=muted, anchor="mm")
+        if tensor is None:
+            draw.ellipse((x, 188, x + 228, 416), outline="#607777", width=3)
+        else:
+            ball = beachball(tensor, 228)
+            image.paste(ball, (x, 188), ball)
+    _plot_observations(draw, fm, 144, 302, 110)
+    line(280, 197, f"有效初動 {fm.get('station_count', 0)} 站", 26)
+    for i, row in enumerate(rows):
+        if solved and row.startswith("NP"):
+            line(280, 242 + 38 * i, row, 22)
+        else:
+            line(280, 242 + 38 * i, row, 21, gold if not solved and not i else muted)
+
+    mw, depth = research.get("mw"), research.get("centroid_depth_km")
+    head = []
+    if mw is not None:
+        head.append(f"Mw {mw:.2f}")
+    if depth is not None:
+        head.append(
+            f"矩心 {depth:.0f} km"
+            + ("（未約束）" if research.get("centroid_depth_resolved") is False else "")
+        )
+    line(878, 197, " · ".join(head) or "自動反演", 25, mint, 292)
+    planes = _plane_lines(research.get("nodal_planes") or [])
+    if planes:
+        line(878, 242, "走向 / 傾角 / 滑移角", 20, muted)
+        for i, plane in enumerate(planes):
+            line(878, 280 + 38 * i, f"NP{i + 1}   {plane}", 22)
+    fit = []
+    if research.get("station_count"):
+        fit.append(f"反演 {research['station_count']} 站")
+    if research.get("vr_pct") is not None:
+        fit.append(f"VR {research['vr_pct']:.0f}%")
+    line(878, 356, " · ".join(fit), 21, muted)
+    check = research.get("first_motion_check") or {}
+    label = POLARITY_CHECKS.get(check.get("status"), "")
+    if check.get("misfit") is not None:
+        label = f"初動不符 {check['misfit']:.0%}"
+    line(878, 394, label, 21, gold if check.get("status") == "conflict" else muted)
+    if method == research["id"]:
+        role = "定位圖代表機制｜採用研究首選"
+    else:
+        source = RESEARCH_NAMES.get(method, "區域 CMT" if method else "暫無代表解")
+        role = f"定位圖代表機制｜{source}　·　研究首選僅供比較"
+    if conflict:
+        role += "（初動與區域 CMT 有歧異）"
+    line(30, footer + 37, role, 23, gold, 1140)
+    notes = [
+        ("站點圖例", "左圖為下半球投影，黑點表示初動向上，白點表示初動向下。"),
+        ("初動限制", "P 波初動僅作雙力偶極性試算，不估計 Mw、ISO 或 CLVD。"),
+        ("節面判讀", "兩組節面均可能是斷層面，僅憑機制解無法判定實際斷層面。"),
+    ]
+    for i, (label, note) in enumerate(notes):
+        y = footer + 79 + 35 * i
+        line(30, y, label, 21, mint)
+        line(144, y, note, 21, ink, 1026)
+    draw.line((30, footer + 179, 1170, footer + 179), fill="#34494d", width=2)
+    line(
+        30, footer + 207, "TWERG Tighnari-SeisLOC　·　系統仍在實驗中，僅供研究參考", 20, muted, 1140
+    )
+    return image
+
+
+def mechanism_image(event, path, *, research=None, approved_cmt=None):
     from .reporting import font, local_time
+
+    if research and research.get("tensor_ned_nm") is not None:
+        image = _comparison(event, research, approved_cmt, font, local_time)
+        image.save(path)
+        return path
 
     image = Image.new("RGB", (1200, 520), "#10191b")
     draw = ImageDraw.Draw(image)
@@ -56,18 +217,8 @@ def mechanism_image(event, path):
     else:
         draw.ellipse((40, 150, 300, 410), outline="#607777", width=3)
         lines = ["資料不足或機制未約束，暫不繪製候選解", *fm.get("reasons", [])]
+    _plot_observations(draw, fm, 170, 280, 126)
     if fm.get("status") != "stale":
-        for obs in fm.get("observations", []):
-            az, theta = np.deg2rad([obs["azimuth"], obs["takeoff"]])
-            if theta > np.pi / 2:
-                theta, az = np.pi - theta, az + np.pi
-            radius = 126 * np.sqrt(2) * np.sin(theta / 2)
-            x, y = 170 + radius * np.sin(az), 280 - radius * np.cos(az)
-            draw.ellipse(
-                (x - 4, y - 4, x + 4, y + 4),
-                fill="black" if obs["polarity"] > 0 else "white",
-                outline="#888888",
-            )
         if fm.get("observations"):
             lines.append("站點：黑＝向上，白＝向下（下半球）")
     lines += [
@@ -105,7 +256,7 @@ REASONS = {
 }
 
 
-def public_mechanism(event, approved_cmt=None):
+def public_mechanism(event, approved_cmt=None, research=None):
     """Choose a public representative after checking agreement between eligible methods."""
     from ..processing.cmt import kagan
     from ..processing.focal import polarity_agreement
@@ -137,6 +288,13 @@ def public_mechanism(event, approved_cmt=None):
         angle = kagan(tensors["regional_cmt"], tensors["first_motion"])
         if angle is None or angle > 35:
             return None, {"kagan_deg": angle}
+    if not tensors and research and research.get("release_eligible") and not approved_cmt:
+        from ..processing.mechanism_consensus import tensor, family
+
+        if family(research["id"]) == "cap" and tensor(research) is not None:
+            check = polarity_agreement(research["tensor_ned_nm"], first_motion, event or {})
+            if not check or check["status"] != "conflict":
+                return research["id"], None
     return next(iter(tensors), None), None
 
 
@@ -165,8 +323,13 @@ def _official(event, fm, approved_cmt, preferred):
     """Title, tensor, nodal planes, Mw, depth summary, stations and metrics of the public pick."""
     from .records import depth_label
 
-    if preferred == "regional_cmt":
+    if preferred != "first_motion":
         solution = approved_cmt
+        label = (
+            "臺灣區域 CMT（實驗）"
+            if preferred == "regional_cmt"
+            else RESEARCH_NAMES[preferred.split(":")[0]]
+        )
         depth = solution.get("centroid_depth_km")
         summary = f"矩心深度 {depth:.0f} km" if depth is not None else "矩心深度 -"
         if depth is not None and solution.get("centroid_depth_resolved") is False:
@@ -185,8 +348,8 @@ def _official(event, fm, approved_cmt, preferred):
             )
         ]
         return dict(
-            title="代表震源機制｜臺灣區域 CMT（實驗）",
-            short_title="代表機制｜臺灣區域 CMT（實驗）",
+            title="代表震源機制｜" + label,
+            short_title="代表機制｜" + label,
             tensor=solution["tensor_ned_nm"],
             planes=solution.get("nodal_planes", [])[:2],
             mw=solution.get("mw"),
@@ -305,6 +468,18 @@ def _draw_split(image, draw, event, font, colors, fm, preferred, conflict, appro
             lines.append((detail, 14, muted))
         if conflict is None:
             lines += [(REASONS.get(r, r), 14, muted) for r in fm.get("reasons", [])]
+        if fm.get("observations") and len(lines) < 5:
+            from ..processing.focal import motion_summary
+
+            stats = motion_summary(fm)
+            if "gap_deg" in stats:
+                lines.append(
+                    (
+                        f"上 {stats['up']} · 下 {stats['down']} · 初動 GAP {stats['gap_deg']:.0f}°",
+                        14,
+                        muted,
+                    )
+                )
         title = "代表震源機制"
         if "station_count" in fm:
             title += f"（有效初動 {fm['station_count']} 站）"
@@ -323,8 +498,19 @@ def _draw_split(image, draw, event, font, colors, fm, preferred, conflict, appro
         fit.append(f"留一站 VR {research['holdout_vr_pct']:.0f}%")
     elif research.get("validation_vr_pct") is not None:
         fit.append(f"共同留站 VR {research['validation_vr_pct']:.0f}%")
+    if research["id"] == "regional_aqua":
+        if research.get("vr_pct") is not None:
+            fit.append(f"VR {research['vr_pct']:.0f}%")
+        if research.get("azimuth_gap_deg") is not None:
+            fit.append(f"GAP {research['azimuth_gap_deg']:.0f}°")
+        diag = research.get("aqua_diagnostics") or {}
+        edge = (diag.get("depth_probe") or {}).get("edge")
+        if edge:
+            head.append("最深格點" if edge == "deep" else "最淺格點")
     check = research.get("first_motion_check") or {}
     polarity = POLARITY_CHECKS.get(check.get("status"))
+    if check.get("status") == "insufficient_data":
+        polarity = f"初動僅 {check.get('count', 0)} 站"
     if polarity and check.get("misfit") is not None and check["status"] != "consistent":
         polarity += f" {check['misfit']:.0%}"
     lines = [
@@ -351,7 +537,10 @@ def draw_footer(image, event, font, colors, root, *, approved_cmt=None, research
 
     draw = ImageDraw.Draw(image)
     fm = (event or {}).get("focal_mechanism") or {}
-    preferred, conflict = public_mechanism(event, approved_cmt)
+    preferred, conflict = public_mechanism(event, approved_cmt, research)
+    if preferred and preferred.startswith("regional_cap"):
+        approved_cmt = research
+        research = None  # The accepted CAP is already drawn in the main panel.
     text, muted = colors["text"], colors["muted"]
     border = "#293c40"
     draw.rectangle((455, 971, 1251, 1126), fill="#142124", outline=border)
@@ -361,7 +550,7 @@ def draw_footer(image, event, font, colors, root, *, approved_cmt=None, research
             image, draw, event, font, colors, fm, preferred, conflict, approved_cmt, research
         )
     elif preferred:
-        regional = preferred == "regional_cmt"
+        regional = preferred != "first_motion"
         pick = _official(event, fm, approved_cmt, preferred)
         title, tensor, planes = pick["title"], pick["tensor"], pick["planes"]
         mw, summary, stations, metrics = (

@@ -106,6 +106,15 @@ def main(argv=None):
         research=settings.association_research,
     )
     _pipeline.configure(rescan=settings.rescan)
+    from .processing import source_type as _source_type
+
+    _source_type.configure(enabled=settings.source_type)
+    from .processing import event_flags as _event_flags
+
+    _event_flags.configure(enabled=settings.event_flags)
+    from .processing import magnitude as _magnitude
+
+    _magnitude.configure(highpass_fallback=settings.ml_highpass_fallback)
     if not getattr(args, "verbose", False):
         from .logging_utils import RepeatedFilter
 

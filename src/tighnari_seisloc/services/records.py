@@ -37,6 +37,13 @@ DEPTH_STATION_MIN_KM = 25
 DEPTH_STATION_RATIO = 1.5
 # Below this the best fit sits on the surface and only "very shallow" is meaningful.
 SURFACE_KM = 1
+# A public CAP mechanism's centroid depth stands in for an unresolved (不明) depth, labelled
+# "約 19 km（機制解）". 2026-12-21 replay of 39 depth-resolved CAP solutions against catalogue
+# depths: median |dz| 4 km, bias -0.6 km, 6/39 off by more than 10 km. Unresolved locator
+# depths were 9.4 km off CWA (median), resolved ones 2.9 km, so it beats hiding the
+# depth but is not given as a located value. A centroid is not a hypocentre either.
+MECHANISM_DEPTH_SPAN_KM = 10
+MECHANISM_SUFFIX = "（機制解）"
 
 
 def shallow_range(value, limit=VERY_SHALLOW_MAX_KM):
@@ -129,8 +136,38 @@ def upper_bound(event):
     return surface_range(event, UPPER_BOUND_MAX_KM)
 
 
+def mechanism_depth(solution):
+    """Centroid depth of a public CAP solution when it can stand in for an unresolved depth.
+
+    The grid search must bound the centroid on both sides and its near-optimum depths may
+    span at most MECHANISM_DEPTH_SPAN_KM.
+    """
+    if not isinstance(solution, dict) or solution.get("centroid_depth_resolved") is not True:
+        return None
+    depth = solution.get("centroid_depth_km")
+    near = [v for v in solution.get("near_optimum_depth_km") or [] if finite(v)]
+    if not finite(depth) or depth <= 0 or not near:
+        return None
+    if max(near) - min(near) > MECHANISM_DEPTH_SPAN_KM:
+        return None
+    return float(depth)
+
+
+def is_mechanism_label(label):
+    return isinstance(label, str) and label.endswith(MECHANISM_SUFFIX)
+
+
 def depth_label(event):
-    """Catalogue depth: "12.3 km", "約 4 km", "很淺", "< 20 km" or "不明"."""
+    """Catalogue depth: "12.3 km", "約 4 km", "很淺", "< 20 km", "約 19 km（機制解）" or "不明"."""
+    label = located_depth_label(event)
+    depth = event.get("mechanism_depth_km")
+    if label == UNKNOWN_DEPTH and finite(depth) and depth > 0:
+        return f"{APPROXIMATE} {depth:.0f} km{MECHANISM_SUFFIX}"
+    return label
+
+
+def located_depth_label(event):
+    """depth_label from the hypocentre alone."""
     depth = event.get("depth_km")
     if event.get("depth_status") == "constrained" and finite(depth) and depth > 0:
         resolved = station_resolves(event, plausible_top(event, depth))
@@ -150,7 +187,7 @@ def depth_label(event):
 
 def depth_unresolved_reason(event):
     """Why a located depth is hidden, when the cause is station geometry."""
-    if depth_label(event) != UNKNOWN_DEPTH:
+    if located_depth_label(event) != UNKNOWN_DEPTH:
         return None
     depth = event.get("depth_km")
     candidate = (
@@ -162,6 +199,8 @@ def depth_unresolved_reason(event):
 def depth_fields(event):
     """Depth label and, when station geometry hides the value, the reason."""
     fields = {"depth_display": depth_label(event)}
+    if is_mechanism_label(fields["depth_display"]):
+        fields["mechanism_depth_km"] = event["mechanism_depth_km"]
     note = depth_unresolved_reason(event)
     if note:
         fields["depth_note"] = note

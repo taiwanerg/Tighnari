@@ -497,8 +497,13 @@ def install_admin(app, settings, store, publication_lock):
     ):
         auth.session(request)
         result = store.admin_listing(q, review, limit, offset)
+        from .cwa_reports import matched_ids
+
+        with store.connect() as db:
+            matched = matched_ids(db, (item["id"] for item in result["items"]))
         for item in result["items"]:
             item["review"] = review_of(item)
+            item["cwa_matched"] = item["id"] in matched
         return result
 
     @router.get("/api/events/{eid}")
@@ -507,8 +512,15 @@ def install_admin(app, settings, store, publication_lock):
         event = store.get(eid, include_deleted=True)
         if event is None:
             raise HTTPException(404, "找不到事件")
+        from .cwa_reports import report_for
+
         return dict(
-            event={**store.summary(event), "review": review_of(event)}, audit=store.admin_audit(eid)
+            event={
+                **store.summary(event),
+                "review": review_of(event),
+                "cwa_report": report_for(store, eid),
+            },
+            audit=store.admin_audit(eid),
         )
 
     @router.get("/api/events/{eid}/mechanisms")

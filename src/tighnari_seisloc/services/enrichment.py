@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .review import preserve_normal_ml
 from ..acquisition.bats import acquire_bats
 from ..legacy.location import distance
 from ..processing.pipeline import analyze
@@ -42,7 +43,7 @@ def merge_records(original, supplemental, origin, preferred_provider="bats"):
                     not any(r.clipped for r in rows),
                     round(min(full, coverage) * 2),
                     round(coverage * 2),
-                    {"HH": 4, "BH": 3, "EH": 2, "HN": 1}.get(rows[0].family, 0),
+                    {"HH": 4, "BH": 3, "EH": 2, "SH": 2, "HN": 1}.get(rows[0].family, 0),
                     provider == preferred_provider,
                     sid,
                 ),
@@ -248,6 +249,7 @@ class BatsEnrichment:
                     window=[origin - WINDOW_BEFORE, origin + WINDOW_AFTER],
                 ),
             )
+            preserve_normal_ml(candidate, latest)
             reports = self.settings.root / "runtime/reports"
             wavefile = reports / f"{eid}-r{candidate['revision']}-waveforms.npz"
             save_records(archived + extra, wavefile)

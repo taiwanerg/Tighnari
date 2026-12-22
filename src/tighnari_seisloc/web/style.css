@@ -593,6 +593,9 @@ h2 {
   line-height: 1.7;
   font-size: 17px;
 }
+.source-type-notice {
+  border-left-color: #e0a84f;
+}
 .detail-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(310px, 1fr);
@@ -829,6 +832,7 @@ th {
   margin: 0;
   max-width: 240px;
 }
+#teleseismic-status { color: var(--used); }
 .wave-note {
   padding: 8px 16px;
   font-size: 16px;
@@ -1101,6 +1105,43 @@ th {
 .about-article ul, .about-article ol { margin: 0 0 1em; padding-left: 1.4em; }
 .about-article li { margin-bottom: 0.3em; }
 .about-article a { color: #8edbc3; }
+.mechanism-flow { margin: 1.5rem 0; text-align: center; }
+.mechanism-flow figcaption { font-weight: 700; }
+.mechanism-flow small { color: var(--muted); font-weight: 400; }
+.mechanism-paths {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 1rem;
+  font-size: 16px;
+  line-height: 1.6;
+}
+.mechanism-paths section { --path: #8edbc3; display: flex; flex-direction: column; }
+.mechanism-paths section + section { --path: #91caff; }
+.mechanism-paths h4 { color: var(--path); margin: 0.75rem 0; font-size: 18px; }
+.mechanism-paths h4::before { content: "↓"; display: block; }
+.mechanism-paths ol { list-style: none; padding: 0; margin: 0; }
+.mechanism-paths li {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin: 0 0 2rem;
+  position: relative;
+}
+.mechanism-paths li::after {
+  content: "↓";
+  position: absolute;
+  inset: 100% 0 auto;
+  line-height: 2rem;
+  color: var(--path);
+}
+.mechanism-paths p { border-top: 2px solid var(--path); padding: 0.65rem; color: var(--muted); }
+.arch-diagram { margin: 1.5rem 0; width: min(75rem, calc(100vw - 48px)); }
+.arch-scroll { overflow-x: auto; }
+.arch-diagram svg { display: block; width: 100%; min-width: 720px; height: auto; font-family: inherit; }
+.arch-diagram figcaption { color: var(--muted); font-size: 14px; margin-top: 0.5rem; max-width: 42rem; }
+.mechanism-detail summary { cursor: pointer; color: #8edbc3; }
+.mechanism-detail img { display: block; margin: 1rem auto; width: 100%; height: auto; }
 .records-heading h1 { font-size: 30px; margin: 0 0 16px; }
 .records-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 16px; padding: 18px; margin: 16px 0 20px; }
 .records-filters label { display: grid; gap: 8px; color: var(--muted); }
@@ -1258,4 +1299,47 @@ button.record-select:hover { text-decoration: underline; }
   .section-canvas {
     height: 560px;
   }
+}
+
+.mechanism-research-card > div { min-width: 0; flex: 1; }
+.mechanism-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 105px), 1fr));
+  gap: 0.5rem;
+  max-width: 32rem;
+  margin: 0.65rem 0;
+}
+.mechanism-metrics > div {
+  padding: 0.4rem 0.55rem;
+  border-left: 2px solid var(--blue);
+  background: var(--bg);
+}
+.mechanism-metrics span { font-size: 0.84rem; color: var(--muted); }
+.mechanism-metrics b { display: block; font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+.mechanism-metrics .caution { border-color: var(--used); }
+.mechanism-metrics .caution b, .mechanism-caution { color: var(--used); }
+.mechanism-tests { margin-block: 0.5rem; min-width: 0; }
+.mechanism-research-card .mechanism-tests summary { cursor: pointer; color: var(--blue); }
+.detail-research .mechanism-research-card details { padding-inline: 0; }
+.mechanism-depth > div {
+  display: grid;
+  grid-template-columns: 3.7em minmax(0, 1fr) 4.9em 2.1em;
+  gap: 0.4em;
+  align-items: center;
+  text-align: right;
+  font-size: 0.86rem;
+  line-height: 1.65;
+}
+.mechanism-depth meter { width: 100%; min-width: 0; }
+.mechanism-station-table { max-width: 100%; overflow-x: auto; }
+.mechanism-station-table table { min-width: 0; width: 100%; font-variant-numeric: tabular-nums; }
+.mechanism-station-table :is(td, th) { text-align: right; white-space: nowrap; padding: 0.35rem; }
+.mechanism-station-table :is(td, th):first-child { text-align: left; }
+@media (max-width: 540px) {
+  .mechanism-research-card { display: block; }
+  .mechanism-research-card img { float: right; width: 68px; height: 68px; margin-left: 0.5rem; }
+  .mechanism-metrics, .mechanism-tests { clear: both; }
+  .mechanism-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mechanism-metrics > div { padding: 0.3rem; }
+  .mechanism-metrics span { font-size: 0.75rem; }
 }

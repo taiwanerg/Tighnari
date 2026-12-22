@@ -175,6 +175,7 @@ def invert(
     surface_offsets=(0,),
     surface_fraction=None,
     skip_degenerate_depths=False,
+    control_depth_km=None,
 ):
     """Fit displacement against five Green functions per channel and unit N m.
 
@@ -285,6 +286,20 @@ def invert(
     planes = nodal_planes(moment)
     if not m0 or planes is None:
         return dict(result, status="unconstrained", reasons=["unresolved_dc"]), None
+
+    if control_depth_km is not None:
+        # Same stations, weights and delay search as the free-depth inversion.
+        index = int(np.argmin(np.abs(np.asarray(depths) - control_depth_km)))
+        fixed = from_coefficients(depth_coefficients[index])
+        scalar = float(np.linalg.norm(fixed) / np.sqrt(2))
+        if scalar and np.isfinite(profile[index]):
+            result["fixed_depth_control"] = dict(
+                depth_km=float(depths[index]),
+                mw=moment_magnitude(scalar),
+                vr_pct=float(profile[index]),
+                tensor_ned_nm=fixed.tolist(),
+                kagan_deg=kagan(moment, fixed),
+            )
 
     scores = []
     sensitivities = []

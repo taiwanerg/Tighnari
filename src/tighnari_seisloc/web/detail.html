@@ -4,12 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>事件詳細資訊 · Tighnari</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261215-section" />
+    <link rel="stylesheet" href="/static/style.css?v=20261221-aqua-evidence" />
     <!-- Fetch detail.js's imports in parallel with it; keep versions equal to its imports. -->
-    <link rel="modulepreload" href="/static/detail.js?v=20261216-depth-bound" />
-    <link rel="modulepreload" href="/static/common.js?v=20261216-depth-bound" />
+    <link rel="modulepreload" href="/static/detail.js?v=20261221-dual2" />
+    <link rel="modulepreload" href="/static/common.js?v=20261221-depth-mechanism" />
     <link rel="modulepreload" href="/static/section.js?v=20261216-reset" />
-    <link rel="modulepreload" href="/static/mechanisms.js?v=20261216-depth-bound" />
+    <link rel="modulepreload" href="/static/mechanisms.js?v=20261221-aqua-fallback" />
   </head>
   <body>
     <header>
@@ -32,6 +32,9 @@
         自動定位，未經人工覆核。品質等級不是機率。
       </div>
       <div class="notice" id="review-notice" hidden></div>
+      <div class="notice source-type-notice" id="source-type-notice" hidden></div>
+      <div class="notice source-type-notice" id="overlap-notice" hidden></div>
+      <div class="notice" id="cwa-notice" hidden></div>
       <nav class="detail-tabs" role="tablist" aria-label="事件資料分頁">
         <button type="button" role="tab" id="tab-location" data-tab="location" aria-controls="panel-location">定位</button
         ><button type="button" role="tab" id="tab-intensity" data-tab="intensity" aria-controls="panel-intensity" hidden>P-Alert 震度</button
@@ -128,7 +131,7 @@
         <section class="panel detail-research" id="research-section" hidden aria-labelledby="research-title">
           <div class="panel-head"><h2 id="research-title">自動機制試算</h2><span class="muted" id="research-state" role="status"></span></div>
           <div class="research-body">
-            <p class="wave-note">以波形與初動自動計算的研究候選，未經人工覆核；只有通過品質檢查的候選會繪出海灘球，研究首選另標於定位圖右下。</p>
+            <p class="wave-note">自動試算尚未經人工覆核。通過檢查的候選才顯示海灘球。擬合品質評估單一方法，整體等級反映不同方法是否支持同一解。</p>
             <div id="research-primary" class="research-cards"></div>
             <details id="research-more" hidden>
               <summary id="research-more-label">研究診斷：未通過的候選</summary>
@@ -266,6 +269,6 @@
     <footer class="page-footer">
       <span>僅供參考，地震資料應以中央氣象署為準。本研究使用氣象署地震及地球物理資料管理系統的觀測資料，資料公開網址為https://gdms.cwa.gov.tw。</span>
     </footer>
-    <script type="module" src="/static/detail.js?v=20261216-depth-bound"></script>
+    <script type="module" src="/static/detail.js?v=20261221-dual2"></script>
   </body>
 </html>

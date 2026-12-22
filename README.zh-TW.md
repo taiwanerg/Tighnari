@@ -107,6 +107,7 @@ research/          封存的研究摘要
 - ML 約 6.5 以上會飽和，系統會加註提醒。
 - 公開測站可用性會變動。BATS FDSN 服務不可用期間，BATS 補強預設停用（2026-11-22 驗證）。
 - 震源機制與 CMT 解為實驗性結果，通過品質門檻才會顯示。
+- AQUA 卡片分列波形擬合品質、有效站數、方位缺口與初動對照。展開「穩定性與逐站擬合」可查看深度與 VR、逐站資料及移除部分測站後的方向變化。延伸深度與第二頻帶只供複查，不會自動取代原解。
 
 ## 參考資料
 
@@ -127,6 +128,7 @@ research/          封存的研究摘要
 - **W-phase** — Kanamori, H., & Rivera, L. (2008). Source inversion of W phase. *Geophys. J. Int.*, 175(1), 222–238；[ga-wphase](https://github.com/GeoscienceAustralia/ga-wphase)
 - **格林函數** — Wang, R. (1999). *Bull. Seismol. Soc. Am.*, 89(3), 733–741（[QSEIS](https://git.pyrocko.org/pyrocko/fomosto-qseis)）；[Pyrocko 全球波形庫](https://gf.pyrocko.org/gfws/static/stores/global_20s_shallow/)
 - **設計參考**（獨立實作）— [Early-est](https://doi.org/10.5194/nhess-15-2019-2015)、[FilterPicker](https://doi.org/10.1785/gssrl.83.3.531)、[GlobalQuake](https://github.com/xspanger3770/GlobalQuake)
+- **QuakeNeko**（YuYu1015／ExpTech，[GitHub](https://github.com/ExpTechTW/QuakeNeko)，AGPL-3.0）— 測道品質檢查移植自 `qc.rs`；AQUA 式區域 CMT 依其 `cmt.rs` 實作；TW-PS-H14 網格與三維走時彎曲修正取自其資產與 fast-marching 走時表；定位後補挑相與關聯重搜參考其設計。詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ### 資料
 

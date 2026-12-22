@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 
+from .review import is_highpass_ml, preserve_normal_ml
 from ..acquisition.gdms import acquire_gdms, GdmsUnavailable
 from ..processing.focal import FOCAL_VERSION, LOCATION_FIELDS, first_motions, gdms_mechanism_check
 from ..processing.pipeline import analyze
@@ -158,6 +159,15 @@ class GdmsEnrichment:
         fingerprint.update(f"{prior['revision']}:{self.settings.picker}:{FOCAL_VERSION}".encode())
         if self.settings.focal_joint_shadow or self.settings.adaptive_cmt_enabled:
             fingerprint.update(b":joint-validation")
+        if getattr(self.settings, "focal_extension", False):
+            fingerprint.update(b":focal-extension-v1")
+            calibration = self.settings.root / "runtime/focal-extension/approved-corrections.json"
+            try:
+                fingerprint.update(calibration.read_bytes())
+            except FileNotFoundError:
+                pass
+            except OSError:
+                LOG.warning("Cannot fingerprint optional focal corrections")
         seen = set()
         for entry in json.loads(ready).get("files", []):
             for name in (entry["waveform"], entry["inventory"]):
@@ -500,7 +510,14 @@ class GdmsEnrichment:
                 previous_ml = next(
                     (m for m in prior.get("magnitudes", []) if m["type"] == "ML"), {}
                 )
-                if ml["value"] is not None and ml["count"] >= int(previous_ml.get("count") or 0):
+                if (
+                    is_highpass_ml(ml) != is_highpass_ml(previous_ml)
+                    and previous_ml.get("value") is not None
+                ):
+                    prefer_new = not is_highpass_ml(ml)
+                else:
+                    prefer_new = ml["count"] >= int(previous_ml.get("count") or 0)
+                if ml["value"] is not None and prefer_new:
                     candidate.update(
                         magnitude=ml["value"],
                         magnitude_type="ML",
@@ -511,6 +528,11 @@ class GdmsEnrichment:
                     candidate["magnitudes"] = [ml] + [
                         m for m in prior.get("magnitudes", []) if m["type"] != "ML"
                     ]
+                    from ..processing import event_flags
+
+                    if event_flags.ENABLED:
+                        # The new ML used other stations; re-check overlap against them.
+                        event_flags.annotate(candidate, measurements, others=report["events"])
             candidate["focal_mechanism"] = first_motions(
                 measurements,
                 mechanism_event,
@@ -535,6 +557,42 @@ class GdmsEnrichment:
                 reasons=["機制計算失敗，定位補強仍保留"],
                 error=type(exc).__name__,
             )
+        if (
+            getattr(self.settings, "focal_extension", False)
+            and candidate["focal_mechanism"]["status"] != "failed"
+        ):
+            try:
+                from ..processing.focal_family import analyze as analyze_family, extract
+                from ..processing.focal_posterior import trials
+
+                root = self.settings.root / "runtime/focal-extension"
+                calibration = root / "approved-corrections.json"
+                controls = json.loads(calibration.read_text()) if calibration.is_file() else {}
+                shadow = candidate["focal_mechanism"]
+                source = dict(mechanism_event, id=eid)
+                if not (self.settings.adaptive_cmt_enabled or self.settings.focal_joint_shadow):
+                    shadow = first_motions(
+                        measurements, source, refine_onsets=True, validate_joint=True
+                    )
+                results = trials(shadow, controls, source)
+                family = analyze_family(
+                    root / "families.sqlite3", source, extract(source, measurements, shadow)
+                )
+                save_json(
+                    directory / "focal-extension.json",
+                    dict(
+                        status="shadow",
+                        event_id=eid,
+                        input_signature=signature,
+                        base_revision=prior["revision"],
+                        location=shadow.get("location"),
+                        calibrated=bool(controls),
+                        results=results,
+                        family=family,
+                    ),
+                )
+            except Exception:
+                LOG.exception("Focal research evaluation failed for %s", eid)
         if self.settings.focal_joint_shadow and candidate["focal_mechanism"]["status"] != "failed":
             try:
                 shadow = candidate["focal_mechanism"]
@@ -608,6 +666,7 @@ class GdmsEnrichment:
             candidate.update(
                 id=eid, revision=prior["revision"] + 1, map_radius_km=self.settings.map_radius_km
             )
+            preserve_normal_ml(candidate, prior)
             reports = self.settings.root / "runtime/reports"
             wavefile = reports / f"{eid}-r{candidate['revision']}-waveforms.npz"
             save_records(measurements, wavefile)

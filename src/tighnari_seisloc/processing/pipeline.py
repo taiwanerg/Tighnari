@@ -7,6 +7,7 @@ from .picking import pick
 from .location import associate
 from .rescan import rescan as rescan_event
 from .magnitude import taiwan_ml
+from . import event_flags, source_type
 from .geography import place_name
 from ..acquisition.fdsn import save_json
 
@@ -69,9 +70,23 @@ def analyze(
         event["magnitude_count"] = ml["count"]
         event["magnitude_method"] = ml["method"]
         event["magnitude_saturation"] = ml["saturation_risk"]
+        if source_type.ENABLED:
+            source_type.annotate(
+                event,
+                records if measurement_records is None else measurement_records,
+                others=events,
+            )
         event["picker_methods"] = methods
         event["stations"] = [r.station() for r in records]
         event["picks"] = picks
+    if event_flags.ENABLED:
+        # After the loop: overlap needs the ML of every other event.
+        for event in events:
+            event_flags.annotate(
+                event,
+                records if measurement_records is None else measurement_records,
+                others=events,
+            )
     return dict(
         events=events,
         picks=picks,

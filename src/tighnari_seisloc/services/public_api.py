@@ -12,7 +12,7 @@ import math
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from .records import APPROXIMATE, UNKNOWN_DEPTH, UPPER_BOUND, VERY_SHALLOW
+from .records import APPROXIMATE, UNKNOWN_DEPTH, UPPER_BOUND, VERY_SHALLOW, is_mechanism_label
 from .review import review_of
 from .seo import event_path, public_base
 
@@ -50,6 +50,9 @@ def _depth(event):
         quality, depth = "very_shallow", None
     elif not label or label == UNKNOWN_DEPTH:
         quality, depth = "unresolved", None
+    elif is_mechanism_label(label):
+        # Not a located depth: the centroid of the public CAP mechanism, published apart.
+        quality, depth = "mechanism_centroid", None
     elif label.startswith(UPPER_BOUND):
         # The best fit runs shallow of the truth here; only the bound is published.
         quality, depth = "upper_bound", None
@@ -60,6 +63,8 @@ def _depth(event):
     fields = dict(depth_km=depth, depth_quality=quality, depth_status=event.get("depth_status"))
     if quality == "upper_bound":
         fields["depth_max_km"] = _num(float(label[2:-3]), 1)
+    if quality == "mechanism_centroid":
+        fields["centroid_depth_km"] = _num(event.get("mechanism_depth_km"), 1)
     if event.get("depth_note"):
         fields["depth_note"] = event["depth_note"]
     return fields

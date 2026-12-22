@@ -46,7 +46,10 @@ def direct_json(content):
 
     return Response(
         json.dumps(
-            content, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+            content,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
             default=jsonable_encoder,
         ).encode(),
         media_type="application/json",
@@ -108,11 +111,36 @@ def create_app(settings=None, online=True):
         research=settings.association_research,
     )
     _pipeline.configure(rescan=settings.rescan)
+    from ..processing import source_type as _source_type
+
+    _source_type.configure(enabled=settings.source_type)
+    from ..processing import event_flags as _event_flags
+
+    _event_flags.configure(enabled=settings.event_flags)
+    from ..processing import magnitude as _magnitude
+
+    _magnitude.configure(highpass_fallback=settings.ml_highpass_fallback)
     store = EventStore(settings.database)
+    store.duplicate_merge = settings.duplicate_merge
     store.migrate(settings.root / "runtime/reports/ledger.json")
+    from .teleseismic_guard import TeleseismicGuard
+
+    cwa_active = settings.cwa_reports and bool(settings.cwa_api_key)
+    guard = TeleseismicGuard(settings, store, cwa=cwa_active)
+    from .cwa_reports import CwaReports, report_for
+
+    cwa = CwaReports(settings, store)
+    from .twerg_dyfi import TwergDyfi
+
+    dyfi_active = cwa_active and settings.twerg_dyfi  # needs the cwa_reports rows
+    dyfi = TwergDyfi(settings, store)
     from .monitor import Monitor
 
     monitor = Monitor(settings, store)
+    monitor.guard = guard
+    monitor.cwa = cwa
+    store.candace_auto = settings.candace_auto and online
+    candace_enabled = settings.candace or settings.candace_auto
     from .enrichment import BatsEnrichment
 
     enrichment = BatsEnrichment(settings, store, monitor.publication_lock)
@@ -158,6 +186,60 @@ def create_app(settings=None, online=True):
             return public_cmt(result)
         return None
 
+    def mechanism_depth_of(event):
+        """Centroid depth the public CAP mechanism lends an unresolved (不明) depth, or None.
+
+        Mirrors public_event: a research pick is considered only without an approved
+        regional CMT, and only when public_mechanism makes it the representative.
+        """
+        from .records import UNKNOWN_DEPTH, located_depth_label, mechanism_depth
+
+        if (
+            event.get("summary_only")
+            or event.get("status") != "located"
+            or not (settings.mechanism_consensus and settings.adaptive_cmt_enabled)
+            or located_depth_label(event) != UNKNOWN_DEPTH
+            or approved_cmt(event) is not None
+        ):
+            return None
+        research = research_pick(event)
+        if research is None or public_mechanism(event, None, research)[0] != research["id"]:
+            return None
+        return mechanism_depth(research)
+
+    def sync_mechanism_depth(event):
+        """Bring the stored mechanism_depth_km of a saved ``event`` (updated in place) up to date."""
+        depth = mechanism_depth_of(event)
+        store.set_mechanism_depth(event["id"], event["revision"], depth)
+        if depth is None:
+            event.pop("mechanism_depth_km", None)
+        else:
+            event["mechanism_depth_km"] = depth
+
+    store.after_put = sync_mechanism_depth
+    adaptive.on_saved = sync_mechanism_depth
+
+    def backfill_mechanism_depths():
+        """Events with a mechanism job saved before mechanism depths were stored."""
+        if not (settings.mechanism_consensus and settings.adaptive_cmt_enabled):
+            return
+        with store.connect() as db:
+            ids = [
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT event_id FROM adaptive_cmt_jobs "
+                    "WHERE event_id IN (SELECT id FROM events WHERE status='located')"
+                )
+            ]
+        for eid in ids:
+            if (event := store.get(eid)) is not None:
+                try:
+                    sync_mechanism_depth(event)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "mechanism depth backfill failed for %s", eid
+                    )
+
     @asynccontextmanager
     async def lifespan(app):
         tasks = []
@@ -183,6 +265,7 @@ def create_app(settings=None, online=True):
                     )
                 ),
             ]
+            tasks.append(asyncio.create_task(asyncio.to_thread(backfill_mechanism_depths)))
             if settings.gdms_enabled:
                 tasks.append(asyncio.create_task(gdms.run()))
             if settings.bats_enabled:
@@ -193,6 +276,12 @@ def create_app(settings=None, online=True):
                 tasks.append(asyncio.create_task(regional.run()))
             if settings.adaptive_cmt_enabled:
                 tasks.extend(asyncio.create_task(adaptive.run(kind)) for kind in adaptive.kinds())
+            if settings.teleseismic_guard or settings.teleseismic_qc or candace_enabled:
+                tasks.append(asyncio.create_task(guard.run()))
+            if cwa_active:
+                tasks.append(asyncio.create_task(cwa.run()))
+            if dyfi_active:
+                tasks.append(asyncio.create_task(dyfi.run()))
             if palert_active:
                 tasks.append(asyncio.create_task(palert.run()))
             elif settings.palert_enabled:
@@ -208,6 +297,9 @@ def create_app(settings=None, online=True):
             regional.stopping = True
             adaptive.stopping = True
             palert.stopping = True
+            guard.stopping = True
+            cwa.stopping = True
+            dyfi.stopping = True
             palert.recorder.terminate()
             storage_stop.set()
             for task in tasks:
@@ -254,11 +346,19 @@ def create_app(settings=None, online=True):
                         else {}
                     ),
                     **({"palert": palert.status} if palert_active else {}),
+                    **({"cwa_reports": dict(cwa.status)} if cwa_active else {}),
+                    **({"twerg_dyfi": dict(dyfi.status)} if dyfi_active else {}),
                 }
                 if online
                 else {}
             ),
             analysis_at=monitor.analysis_at,
+            **(
+                {"teleseismic_qc": monitor.interference, "catalogue_status": guard.status}
+                if settings.teleseismic_qc or candace_enabled
+                else {}
+            ),
+            **({"candace": monitor.candace_status} if candace_enabled else {}),
             data_time=monitor.data_time,
             data_delay_s=max(0, time.time() - monitor.data_time) if monitor.data_time else None,
             source_delay_s=max(0, time.time() - source_time) if source_time else None,
@@ -336,7 +436,14 @@ def create_app(settings=None, online=True):
             raise HTTPException(422, "單次查詢最多十年，請縮小日期範圍")
         try:
             return catalogue(
-                store, start, end, mode, status, exclude_no_magnitude, min_quality, min_magnitude,
+                store,
+                start,
+                end,
+                mode,
+                status,
+                exclude_no_magnitude,
+                min_quality,
+                min_magnitude,
                 palert_root=settings.root,
             )
         except (OverflowError, OSError, ValueError):
@@ -355,6 +462,9 @@ def create_app(settings=None, online=True):
         from ..processing.intensity import summary as intensity_summary
 
         event.update(depth_fields(event))
+        event.pop("cwa_report", None)
+        if (report := report_for(store, event.get("id"))) is not None:
+            event["cwa_report"] = report
         if (digest := intensity_summary(load_record(settings.root, event.get("id")))) is not None:
             event["intensity"] = digest
         if event.get("summary_only"):
@@ -371,7 +481,23 @@ def create_app(settings=None, online=True):
                 )
                 if check is not None:
                     result["first_motion_check"] = check
-        event["preferred_mechanism"], conflict = public_mechanism(event, result)
+        research = (
+            research_pick(event)
+            if settings.mechanism_consensus and settings.adaptive_cmt_enabled and result is None
+            else None
+        )
+        event["preferred_mechanism"], conflict = public_mechanism(event, result, research)
+        preferred = event["preferred_mechanism"]
+        if preferred:
+            event["mechanism_grade"] = (
+                "A"
+                if preferred.startswith("regional_cap")
+                or (
+                    preferred == "regional_cmt"
+                    and (event.get("focal_mechanism") or {}).get("status") == "experimental"
+                )
+                else "B"
+            )
         if conflict is not None:
             event["mechanism_conflict"] = conflict
         focal = event.get("focal_mechanism") or {}
@@ -465,6 +591,13 @@ def create_app(settings=None, online=True):
         """Research representative shown beside the official ball, latest revision only."""
         return research_state(event)[0]
 
+    def mechanism_tag(research, cmt):
+        from .reporting import research_tag
+
+        # Both can change while the event revision stays the same.
+        tag = research_tag(research)
+        return tag + "-regional-cmt" if tag and cmt else tag
+
     @app.get("/api/earthquakes/{eid}/mechanism-image")
     def mechanism_image(eid: str, request: Request, revision: int | None = Query(None, ge=1)):
         event = store.get(eid, revision)
@@ -479,10 +612,13 @@ def create_app(settings=None, online=True):
         # Hash the ID rather than using externally supplied path components.
         import hashlib
 
+        research = research_pick(event)
+        cmt = approved_cmt(event) if research else None
+        tag = mechanism_tag(research, cmt)
         name = hashlib.sha256(event["id"].encode()).hexdigest()
-        path = directory / f"{name}-r{event['revision']}-v3-mechanism.png"
+        path = directory / f"{name}-r{event['revision']}-v6{tag}-mechanism.png"
         if not path.exists():
-            render_mechanism(event, path)
+            render_mechanism(event, path, research=research, approved_cmt=cmt)
         return cached_file(request, path, media_type="image/png")
 
     @app.get("/api/earthquakes/{eid}/regional-cmt-image")
@@ -555,8 +691,11 @@ def create_app(settings=None, online=True):
                 for key in ("tensor_ned_nm", "nodal_planes"):
                     row.pop(key, None)
             candidates.append(row)
+        chosen = (result.get("selection") or {}).get("representative")
+        pick = next((row for row in result.get("candidates", []) if row["id"] == chosen), None)
         return dict(
             result,
+            mechanism_image_tag=mechanism_tag(pick, approved_cmt(event) if pick else None),
             candidates=candidates,
             agreement=mechanism_agreement(result.get("candidates", []), passed),
             scope="public_research",
@@ -628,7 +767,8 @@ def create_app(settings=None, online=True):
         key = "waveform_section_image_file" if layout == "section" else "waveform_image_file"
         if event is None or not event.get(key):
             raise HTTPException(
-                404, "此修訂沒有震央距剖面封存圖片" if layout == "section" else "此修訂沒有波形封存圖片"
+                404,
+                "此修訂沒有震央距剖面封存圖片" if layout == "section" else "此修訂沒有波形封存圖片",
             )
         path = Path(event[key]).resolve()
         if (

@@ -23,7 +23,13 @@ def distance_to_location_region(lat, lon):
 
 
 # Inventory coverage does not define the earthquake search region.
-INVENTORY_BOUNDS = (18, 47, 115, 150)
+# West edge 114 E reaches HK.HKPS (Po Shan, 114.14 E) for Taiwan Strait events;
+# select_stations admits nothing else west of 115 E (CB.WHN would come along).
+INVENTORY_BOUNDS = (18, 47, 114, 150)
+
+# Auxiliary sites kept ahead of the farthest-point fill. JP.JMJ2 (Miyakojima,
+# SH only) covers the east side of Yaeyama/Yonaguni events.
+RESERVED = (("JP", "YOJ"), ("JP", "JMJ2"), ("HK", "HKPS"))
 
 
 def select_stations(rows, limit=60):
@@ -33,8 +39,11 @@ def select_stations(rows, limit=60):
     rows = [
         r
         for r in rows
-        if r["network"] != "JP"
-        or distance_to_location_region(r["lat"], r["lon"]) <= SUPPORT_DISTANCE_KM
+        if (
+            r["network"] != "JP"
+            or distance_to_location_region(r["lat"], r["lon"]) <= SUPPORT_DISTANCE_KM
+        )
+        and (r["lon"] >= 115 or (r["network"], r["station"]) in RESERVED)
     ]
     rows = sorted(
         rows, key=lambda r: (r.get("provider") != "earthscope", r["network"], r["station"])
@@ -43,7 +52,7 @@ def select_stations(rows, limit=60):
     for row in rows:
         unique.setdefault((row["network"], row["station"]), row)
     rows = list(unique.values())
-    local = [r for r in rows if 18 <= r["lat"] <= 31 and 115 <= r["lon"] <= 132]
+    local = [r for r in rows if 18 <= r["lat"] <= 31 and 114 <= r["lon"] <= 132]
     korean = [
         r
         for r in rows
@@ -93,9 +102,8 @@ def select_stations(rows, limit=60):
         for r in local
         if r["network"] in ("TW", "TQ", "IU") and 21 <= r["lat"] <= 26.5 and 118 <= r["lon"] <= 123
     ]
-    for row in [r for r in local if (r["network"], r["station"]) == ("JP", "YOJ")] + nearby(
-        priority
-    ):
+    reserved = [r for key in RESERVED for r in local if (r["network"], r["station"]) == key]
+    for row in reserved + nearby(priority):
         if len(chosen) < local_limit:
             add(row)
     remaining = [r for r in nearby(local) if r not in chosen]

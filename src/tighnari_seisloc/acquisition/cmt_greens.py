@@ -14,7 +14,29 @@ MODELS = ("taiwan_wu2007", "taiwan_wu2007_slow")
 # Short-period stores for M3.5-5 waveform fitting near the source: denser
 # depths and distances from 4 km, sampled at 1 Hz for passbands up to 0.25 Hz.
 SHORT_MODELS = ("taiwan_wu2007_short", "taiwan_wu2007_slow_short")
+DEEP_MODELS = ("wu2007_deep", "wu2007_slow_deep")
+OFFSHORE_MODELS = ("wu2007_offshore", "wu2007_slow_offshore")
 GRIDS = {
+    DEEP_MODELS: dict(
+        source_depth_min=100000.0,
+        source_depth_max=350000.0,
+        source_depth_delta=10000.0,
+        distance_min=10000.0,
+        distance_max=510000.0,
+        distance_delta=10000.0,
+        sample_rate=1.0,
+        window=("-20", "+370"),
+    ),
+    OFFSHORE_MODELS: dict(
+        source_depth_min=1000.0,
+        source_depth_max=151000.0,
+        source_depth_delta=5000.0,
+        distance_min=10000.0,
+        distance_max=510000.0,
+        distance_delta=10000.0,
+        sample_rate=1.0,
+        window=("-20", "+370"),
+    ),
     MODELS: dict(
         source_depth_min=2000.0,
         source_depth_max=100000.0,
@@ -133,10 +155,14 @@ def build_stores(root, workers=1, *, diagnostic_grid=False, models=MODELS):
     grid = dict(GRIDS[models])
     window = grid.pop("window")
     if diagnostic_grid:
+        grid["source_depth_max"] += (grid["source_depth_max"] - grid["source_depth_min"]) % (
+            2 * grid["source_depth_delta"]
+        )
         grid.update(
             source_depth_delta=2 * grid["source_depth_delta"],
             distance_delta=2 * grid["distance_delta"],
-            distance_max=grid["distance_max"] + grid["distance_delta"],
+            distance_max=grid["distance_max"]
+            + ((grid["distance_max"] - grid["distance_min"]) % (2 * grid["distance_delta"])),
         )
     for model_id, scale in zip(models, (1, 0.95)):
         folder = root / model_id

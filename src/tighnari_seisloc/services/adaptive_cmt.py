@@ -43,6 +43,7 @@ from ..processing.focal import (
     at_depth,
     depth_unconstrained,
     polarity_agreement,
+    motion_summary,
     solve,
     tensor,
 )
@@ -149,6 +150,8 @@ GDMS_WEIGHT = np.sqrt(0.5)
 CAP_FALLBACK_STEPS = 1
 # Research fields shown in /hoshi beyond the public regional CMT fields.
 RESEARCH_FIELDS = (
+    "aqua_diagnostics",
+    "motion_diagnostics",
     "profile",
     "cap_mw",
     "moment_band_hz",
@@ -158,6 +161,8 @@ RESEARCH_FIELDS = (
     "polarity_ray_depth_km",
     "quality_grade",
     "ray_depth_km",
+    "ray_depth_source",
+    "ray_depth_borrowed",
     "solve_status",
     "representative_kagan_deg",
     "tensor_spread_deg",
@@ -169,6 +174,11 @@ RESEARCH_FIELDS = (
     "method_version",
     "green_version",
     "diagnostic_grid",
+    "centroid_location",
+    "offset_km",
+    "fixed_depth_km",
+    "fixed_depth_mw",
+    "fixed_depth_kagan_deg",
 )
 # From this magnitude (ML or Mwp) the teleseismic W-phase-window CMT is preferred:
 # regional fits of the four M6+ replay events missed RMT and AutoBATS by 30-80 deg,
@@ -383,6 +393,7 @@ def first_motion_observations(event):
 
 
 def _cap_profile(event, greens, inputs, profile, observations):
+    depths = profile.get("depths", CAP_DEPTHS)
     stations, data, masks, audit = prepare_cap(event, inputs, profile)
     base = dict(
         band_hz=list(profile["surface"]), pnl_band_hz=list(profile["pnl"]), profile=profile["name"]
@@ -399,7 +410,7 @@ def _cap_profile(event, greens, inputs, profile, observations):
         return [row], audit
     banks = {}
     for key, band in (("pnl", profile["pnl"]), ("surface", profile["surface"])):
-        for model, bank in greens.banks(event, stations, CAP_DEPTHS, band=band):
+        for model, bank in greens.banks(event, stations, depths, band=band):
             banks.setdefault(model, {})[key] = bank
     bands = dict(pnl=profile["pnl"], surface=profile["surface"])
     rows = []
@@ -425,7 +436,7 @@ def _cap_profile(event, greens, inputs, profile, observations):
             masks,
             banks,
             stations,
-            CAP_DEPTHS,
+            depths,
             bands=bands,
             observations=polarities,
             offsets=profile.get("offsets", DEFAULT_OFFSETS),
@@ -441,8 +452,25 @@ def _cap_profile(event, greens, inputs, profile, observations):
         )
         if ray_depth is not None:
             result["polarity_ray_depth_km"] = ray_depth
-        result["waveform_fits"] = fit_waveforms(result, data, masks, banks, stations, CAP_DEPTHS)
+        result["waveform_fits"] = fit_waveforms(result, data, masks, banks, stations, depths)
         rows.append(result)
+    return rows, audit
+
+
+def cap_trial(event, greens, inputs, mode):
+    """Isolate alternative station selection and depth coverage from approved CAP fits."""
+    profile = dict(profile_for(magnitude(event)), coverage=True)
+    if mode in ("deep", "offshore"):
+        lo, hi, step = (100, 350, 10) if mode == "deep" else (1, 151, 5)
+        if not lo <= event["depth_km"] <= hi:
+            raise ValueError("Event depth outside trial store")
+        profile.update(distance_km=(15, 500), depths=tuple(range(lo, hi + 1, step)))
+    elif mode != "coverage" or not 0 <= event["depth_km"] <= 101:
+        raise ValueError("Unsupported CAP trial")
+    rows, audit = _cap_profile(event, greens, inputs, profile, first_motion_observations(event))
+    for row in rows:
+        row.pop("waveform_fits", None)
+        row.update(id="trial_" + mode + ":" + row["id"], fit_status=row["status"], status="shadow")
     return rows, audit
 
 
@@ -521,6 +549,54 @@ def _within(stations, data, distance_km):
     return [stations[i] for i in pick], data[pick] if pick else data[:0]
 
 
+def aqua_panel(event, inputs, band, window, cache):
+    stations, data, _ = _long_period(event, inputs, band, window, cache)
+    stations, data = _within(stations, data, (aqua.MIN_DIST_KM, aqua.MAX_DIST_KM))
+    if not stations:
+        return stations, data, 0
+    active = int(aqua.component_mask(stations, data, window).any(axis=1).sum())
+    return stations, data, active
+
+
+def aqua_band_probe(event, greens, inputs, cache, result, window):
+    """Second band, same centroid, only matching sites and components. No re-selection."""
+    band = (
+        aqua.HIGHER_BAND if tuple(result["band_hz"]) == aqua.STANDARD_BAND else aqua.STANDARD_BAND
+    )
+    stations, data, _ = aqua_panel(event, inputs, band, window, cache)
+    common = {s["id"]: s["components"] for s in result["stations"]}
+    info = dict(band_hz=list(band), station_count=0, status="insufficient")
+    if not stations:
+        return info
+    mask = aqua.component_mask(stations, data, window)
+    for i, site in enumerate(stations):
+        mask[i] &= [c in common.get(site["id"], "") for c in "ZRT"]
+    keep = np.flatnonzero(mask.any(axis=1)).tolist()
+    info["station_count"] = len(keep)
+    if len(keep) < 5:
+        return info
+    north, east = result["centroid_offset_km"]
+    depths = [result["centroid_depth_km"]]
+    subset = [stations[i] for i in keep]
+    bank = next(iter(greens.banks(_shifted(event, north, east), subset, depths, band=band)))[1]
+    fit = aqua.search(
+        data[keep], mask[keep], list(range(len(keep))), {(north, east): (depths, bank)}, window
+    )
+    if fit is None:
+        return info
+    mt = aqua.from_coefficients(fit["coefficients"])
+    angle = kagan(np.asarray(result["tensor_ned_nm"]), mt)
+    if angle is None:
+        return info
+    return dict(
+        info,
+        status="tested",
+        vr_pct=100 * fit["vr"],
+        kagan_deg=angle,
+        mw=aqua.moment_magnitude(aqua.eigen_moment(mt)),
+    )
+
+
 def aqua_candidate(event, greens, inputs, cache):
     """NIED AQUA-style long-period CMT (as in QuakeNeko) on Tighnari's short-period store.
 
@@ -529,12 +605,11 @@ def aqua_candidate(event, greens, inputs, cache):
     other candidate qualifies.
     """
     band, window = aqua.band_and_window(magnitude(event))
-    stations, data, _ = _long_period(event, inputs, band, window, cache)
-    if band == aqua.STANDARD_BAND and len(stations) < aqua.MIN_INPUTS_STANDARD:
-        higher = _long_period(event, inputs, aqua.HIGHER_BAND, window, cache)
-        if len(higher[0]) > len(stations):
+    stations, data, active = aqua_panel(event, inputs, band, window, cache)
+    if band == aqua.STANDARD_BAND and active < aqua.MIN_INPUTS_STANDARD:
+        higher = aqua_panel(event, inputs, aqua.HIGHER_BAND, window, cache)
+        if higher[2] > active:
             band, (stations, data, _) = aqua.HIGHER_BAND, higher
-    stations, data = _within(stations, data, (aqua.MIN_DIST_KM, aqua.MAX_DIST_KM))
 
     def bank(north, east, depths):
         return next(iter(greens.banks(_shifted(event, north, east), stations, depths, band=band)))[
@@ -545,11 +620,26 @@ def aqua_candidate(event, greens, inputs, cache):
     row = dict(id="regional_aqua", method="regional_aqua", method_version=aqua.VERSION)
     row["green_version"] = getattr(greens, "version", None)
     row["model"] = greens.models[0] if getattr(greens, "models", None) else None
+    diagnostics = {
+        k: result[k]
+        for k in (
+            "inputs",
+            "snr_stations",
+            "component_count",
+            "dc",
+            "stability",
+            "depth_probe",
+            "stations",
+        )
+        if k in result
+    }
+    row["aqua_diagnostics"] = diagnostics
     if "tensor_ned_nm" not in result:
         return dict(
             row,
-            status="insufficient_data",
-            station_count=result.get("inputs", 0),
+            status="insufficient_data" if result["status"] == "insufficient" else "failed",
+            band_hz=list(band),
+            station_count=result.get("station_count", 0),
             reasons=[f"aqua_{result.get('reason', result['status'])}"],
         )
     reasons = []
@@ -557,6 +647,14 @@ def aqua_candidate(event, greens, inputs, cache):
         reasons.append(f"aqua_grade_{result['quality']}")
     if not result["mw_star_agrees"]:
         reasons.append("aqua_mw_disagrees_with_magnitude")
+    if not reasons:
+        try:
+            diagnostics["band_probe"] = aqua_band_probe(
+                event, greens, inputs, cache, result, window
+            )
+        except Exception:
+            LOG.exception("AQUA secondary band unavailable")
+            diagnostics["band_probe"] = dict(status="unavailable")
     return dict(
         row,
         status="experimental" if not reasons else "unconstrained",
@@ -569,6 +667,7 @@ def aqua_candidate(event, greens, inputs, cache):
         nodal_planes=result["nodal_planes"],
         centroid_depth_km=result["centroid_depth_km"],
         centroid_delay_s=result["shift_s"],
+        offset_km=list(reversed(result["centroid_offset_km"])),
         vr_pct=100 * result["vr"],
         station_count=result["station_count"],
         azimuth_gap_deg=result["azimuth_gap_deg"],
@@ -622,6 +721,43 @@ def candidate_view(row):
     return view
 
 
+AQUA_SIBLING_FAMILIES = ("regional_cap", "regional_cap_joint")
+AQUA_SIBLING_POLARITIES = 10
+
+
+def aqua_fallback_check(aqua_row, rows):
+    """Reason to withhold a fallback AQUA pick, or None.
+
+    When AQUA is the only qualified solution, it must lie within CONFLICT_ANGLE of at least
+    one other solution, passed or not: a CAP fit, or first motions from at least
+    AQUA_SIBLING_POLARITIES stations. Without any such solution AQUA stands alone.
+    On 2026-12-21 17:23 (ML 4.2) AQUA v1 was the public research pick at 51 deg from
+    RMT while first motions and CAP agreed with each other within 11 deg and lay 48 and
+    58 deg from AQUA. In the six fallback cases replayed on 2026-12-21 (three archive, three
+    GDMS events) the closest such solution was 8-33 deg away and none was withheld.
+    """
+    mt = np.asarray(aqua_row["tensor_ned_nm"])
+    angles = {}
+    for row in rows:
+        if row.get("tensor_ned_nm") is None or row.get("previous_location"):
+            continue
+        family = row["id"].split(":", 1)[0]
+        if family in AQUA_SIBLING_FAMILIES or (
+            family == "first_motion" and (row.get("station_count") or 0) >= AQUA_SIBLING_POLARITIES
+        ):
+            angles[row["id"]] = kagan(mt, np.asarray(row["tensor_ned_nm"]))
+    found = {k: v for k, v in angles.items() if v is not None}
+    if not found or min(found.values()) <= CONFLICT_ANGLE:
+        return None
+    nearest = min(found, key=found.get)
+    return dict(
+        reason="aqua_disagrees_with_other_methods",
+        nearest=nearest,
+        nearest_kagan_deg=found[nearest],
+        compared=sorted(found),
+    )
+
+
 def selection(rows, *, large=False):
     """Choose within one held-out panel, then compare directions across independent methods.
 
@@ -650,11 +786,18 @@ def selection(rows, *, large=False):
     # ambiguous and corrected none (2026-12-14), so it never vetoes another method.
     if any(r["id"] != "regional_aqua" for r in qualified):
         qualified = [r for r in qualified if r["id"] != "regional_aqua"]
+    withheld = None
+    if [r["id"] for r in qualified] == ["regional_aqua"]:
+        withheld = aqua_fallback_check(qualified[0], rows)
+        if withheld is not None:
+            qualified = []
     if not qualified:
         waiting = any(r["status"] == "waiting" for r in rows)
         state = dict(status="waiting" if waiting else "unconstrained", candidates=[])
         if conflicts:
             state["first_motion_conflicts"] = conflicts
+        if withheld is not None:
+            state["aqua_withheld"] = withheld
         return state
     for i, row in enumerate(qualified):
         for other in qualified[:i]:
@@ -694,9 +837,137 @@ def selection(rows, *, large=False):
     return state
 
 
+def centroid_trial(rows, state):
+    """Compare the free centroid with the existing large-event pick, without publishing it."""
+    trial = next((r for r in rows if r["id"] == "global_centroid"), None)
+    if not trial or not trial.get("tensor_ned_nm"):
+        return None
+    veto = list(trial.get("reasons", []))
+    if (trial.get("first_motion_check") or {}).get("status") == "conflict":
+        veto.append("polarity_conflict")
+    if state["status"] == "ambiguous":
+        veto.append("competing_mechanisms")
+    comparisons = {}
+    for row in rows:
+        if not row.get("tensor_ned_nm") or row["id"] == trial["id"]:
+            continue
+        if (
+            row["id"].split(":")[0]
+            not in ("global", "wphase", "regional_cap", "regional_cap_joint")
+            and row["id"] not in state["candidates"]
+        ):
+            continue
+        angle = kagan(np.asarray(row["tensor_ned_nm"]), np.asarray(trial["tensor_ned_nm"]))
+        comparisons[row["id"]] = dict(kagan_deg=angle, mw=row.get("mw"), status=row.get("status"))
+        if row["id"] in state["candidates"] and (angle is None or angle > CONFLICT_ANGLE):
+            veto.append("competing_mechanisms")
+        if row["id"] == "global" and row["id"] in state["candidates"]:
+            if (
+                row.get("holdout_vr_pct") is None
+                or trial.get("holdout_vr_pct") is None
+                or trial["holdout_vr_pct"] <= row["holdout_vr_pct"]
+            ):
+                veto.append("no_holdout_gain")
+    return dict(
+        method=state.get("representative") if veto else trial["id"],
+        reasons=sorted(set(veto)),
+        comparisons=comparisons,
+    )
+
+
+def select_with_first_motion(event, candidates):
+    """Append current first-motion candidates and evaluate the waveform solutions."""
+    focal = event.get("focal_mechanism")
+    if focal and focal.get("location", event_geometry(event)) == event_geometry(event):
+        candidates.append(
+            candidate_view(
+                dict(
+                    focal,
+                    id="first_motion",
+                    method="first_motion",
+                    motion_diagnostics=motion_summary(focal),
+                    tensor_ned_nm=focal.get("tensor_ned"),
+                )
+            )
+        )
+        for kind in ("joint", "joint_sh"):
+            row = (focal.get("regional_comparison") or {}).get(kind) or {}
+            plane = row.get("plane")
+            if plane:
+                validation = {
+                    name: {
+                        key: fold[key]
+                        for key in (
+                            "eligible_folds",
+                            "attempted_folds",
+                            "kagan_p90_deg",
+                            "prediction",
+                        )
+                        if key in fold
+                    }
+                    for name, fold in row.get("cross_validation", {}).items()
+                }
+                candidates.append(
+                    dict(
+                        id=kind,
+                        method=kind,
+                        status="research_candidate",
+                        tensor_ned_nm=tensor(*plane).tolist(),
+                        station_count=row.get("ratio_count"),
+                        reasons=row.get("reasons", []),
+                        joint_validation=validation,
+                    )
+                )
+    for row in candidates:
+        # Only derive information present in the original tensor and the v1 depth grid.
+        if (
+            row["id"] == "regional_aqua"
+            and row.get("method_version") == "aqua-cmt-tighnari-v1"
+            and not row.get("aqua_diagnostics")
+            and row.get("tensor_ned_nm")
+            and event.get("depth_km") is not None
+        ):
+            depths = aqua.search_depths(event["depth_km"])
+            z = row.get("centroid_depth_km")
+            mt = np.asarray(row["tensor_ned_nm"])
+            if z in depths and mt.shape == (3, 3) and np.isfinite(mt).all():
+                edge = "shallow" if z == depths[0] else "deep" if z == depths[-1] else None
+                row["aqua_diagnostics"] = dict(
+                    legacy=True,
+                    dc=aqua.double_couple_fraction(mt),
+                    depth_probe=dict(range_km=[depths[0], depths[-1]], edge=edge),
+                )
+        if row["id"].split(":", 1)[0] not in POLARITY_SOURCES and row.get("tensor_ned_nm"):
+            check = polarity_agreement(
+                row["tensor_ned_nm"], focal, event, depth_km=row.get("centroid_depth_km")
+            )
+            if check is not None:
+                row["first_motion_check"] = check
+    state = selection(candidates, large=magnitude(event) >= GLOBAL_PRIMARY_MAGNITUDE)
+    return state
+
+
+def borrowed_centroid(candidates):
+    """Centroid of a waveform-only CAP fit, preferring a passed one, then the primary profile."""
+    rows = [
+        row
+        for row in candidates
+        if row["id"].split(":", 1)[0] == "regional_cap"
+        and row.get("centroid_depth_km") is not None
+        and not row.get("previous_location")
+    ]
+    return min(
+        rows,
+        key=lambda r: (r.get("status") != "experimental", ":" in r["id"], r["id"]),
+        default=None,
+    )
+
+
 class AdaptiveCMT:
     def __init__(self, settings, store, publication_lock):
         self.settings, self.store, self.publication_lock = settings, store, publication_lock
+        # Called with the event (under publication_lock) after a job result is stored.
+        self.on_saved = None
         self.stopping = False
         self.greens = None
         self.greens_files = None
@@ -789,7 +1060,9 @@ class AdaptiveCMT:
                 inputs_version.append((provider, path.name, stat.st_size, stat.st_mtime_ns))
         return fingerprint(
             [
-                VERSION,
+                VERSION
+                + (aqua.VERSION if kind == "regional" else "")
+                + ("-centroid1" if kind == "global" and self.settings.wphase_centroid else ""),
                 kind,
                 event_geometry(event),
                 self.green_files(kind),
@@ -908,6 +1181,24 @@ class AdaptiveCMT:
         result["id"] = "global"
         save_json(directory / "result.json", result)
         candidates = [candidate_view(result)]
+        if self.settings.wphase_centroid and result.get("tensor_ned_nm"):
+            try:
+                trial = global_cmt.analyze(event, store_path, directory, centroid=True)
+                global_cmt.qualify(trial, long_result)
+                control = trial.get("fixed_depth_control", {})
+                trial.update(
+                    id="global_centroid",
+                    fixed_depth_km=control.get("depth_km"),
+                    fixed_depth_mw=control.get("mw"),
+                    fixed_depth_kagan_deg=control.get("kagan_deg"),
+                )
+                save_json(directory / "centroid-result.json", trial)
+                candidates.append(candidate_view(dict(trial, status="shadow")))
+            except (OSError, ValueError, RuntimeError, np.linalg.LinAlgError):
+                LOG.exception("W-phase-window centroid search failed")
+                candidates.append(
+                    dict(id="global_centroid", status="failed", reasons=["calculation_failed"])
+                )
         if long_result is not None and long_result.get("tensor_ned_nm"):
             save_json(directory / "long-result.json", long_result)
             candidates.append(
@@ -939,6 +1230,7 @@ class AdaptiveCMT:
             inputs=[(provider, str(wave), str(xml)) for provider, wave, xml in inputs],
             regional_store=self.settings.regional_cmt_store,
             global_store=self.settings.adaptive_global_store,
+            wphase_centroid=self.settings.wphase_centroid,
             excluded_channels=exclusions.rule_text(),
         )
         # Windows may briefly lock files of a killed worker; never fail on cleanup.
@@ -1076,6 +1368,12 @@ class AdaptiveCMT:
                             json.dumps(dict(value, location=geo), allow_nan=False),
                         ),
                     )
+                if self.on_saved is not None:
+                    try:
+                        self.on_saved(current)
+                    except Exception:
+                        # A derived depth label must never cost the stored job.
+                        LOG.exception("on_saved failed for %s", eid)
         finally:
             self.running.pop(kind, None)
         return True
@@ -1146,54 +1444,27 @@ class AdaptiveCMT:
                     previous.extend(rows)
             jobs[kind] = job
             candidates.extend(job["candidates"])
+        state = select_with_first_motion(event, candidates)
+        from ..processing.mechanism_consensus import assess, release_eligible
+
+        consensus = assess(candidates, state)
+        state["consensus"] = consensus
+        pick = next((row for row in candidates if row["id"] == state.get("representative")), None)
+        settled = not any(
+            job["status"] in ("waiting", "running", "failed") for job in jobs.values()
+        )
+        if (
+            self.settings.mechanism_consensus
+            and settled
+            and pick
+            and release_eligible(pick, consensus, self.settings.root / "runtime/cap-release.json")
+        ):
+            pick["release_eligible"] = True
+        if self.settings.wphase_centroid and magnitude(event) >= GLOBAL_PRIMARY_MAGNITUDE:
+            trial = centroid_trial(candidates, state)
+            if trial:
+                state["centroid_trial"] = trial
         focal = event.get("focal_mechanism")
-        if focal and focal.get("location", event_geometry(event)) == event_geometry(event):
-            candidates.append(
-                candidate_view(
-                    dict(
-                        focal,
-                        id="first_motion",
-                        method="first_motion",
-                        tensor_ned_nm=focal.get("tensor_ned"),
-                    )
-                )
-            )
-            for kind in ("joint", "joint_sh"):
-                row = (focal.get("regional_comparison") or {}).get(kind) or {}
-                plane = row.get("plane")
-                if plane:
-                    validation = {
-                        name: {
-                            key: fold[key]
-                            for key in (
-                                "eligible_folds",
-                                "attempted_folds",
-                                "kagan_p90_deg",
-                                "prediction",
-                            )
-                            if key in fold
-                        }
-                        for name, fold in row.get("cross_validation", {}).items()
-                    }
-                    candidates.append(
-                        dict(
-                            id=kind,
-                            method=kind,
-                            status="research_candidate",
-                            tensor_ned_nm=tensor(*plane).tolist(),
-                            station_count=row.get("ratio_count"),
-                            reasons=row.get("reasons", []),
-                            joint_validation=validation,
-                        )
-                    )
-        for row in candidates:
-            if row["id"].split(":", 1)[0] not in POLARITY_SOURCES and row.get("tensor_ned_nm"):
-                check = polarity_agreement(
-                    row["tensor_ned_nm"], focal, event, depth_km=row.get("centroid_depth_km")
-                )
-                if check is not None:
-                    row["first_motion_check"] = check
-        state = selection(candidates, large=magnitude(event) >= GLOBAL_PRIMARY_MAGNITUDE)
         centroid = self.centroid_first_motion(event, focal, candidates, state)
         if centroid is not None:
             candidates.append(centroid)
@@ -1236,24 +1507,41 @@ class AdaptiveCMT:
         return path if path.is_file() else None
 
     def centroid_first_motion(self, event, focal, candidates, state):
-        """Re-solve first motions at the waveform centroid when the located depth is free."""
+        """Re-solve first motions at a waveform centroid when the located depth is free.
+
+        The research pick's centroid is used when there is one. Otherwise the depth of a
+        waveform-only CAP fit is borrowed even if that fit failed its own checks: rays from
+        a hypocentre pinned at the surface put most stations in the wrong place on the
+        focal sphere. On the 2026-11-25 events located at the surface, polarities that
+        disagreed with AutoBATS/RMT fell from 5-6 to 0-1 at the CAP depth. Over the three
+        2026-11-24..12-02 events with at least 10 polarities, the re-solved mechanism moved
+        closer to the reference in four of five pairs (77 -> 53, 63 -> 37, 32 -> 30,
+        31 -> 16 deg) and stayed level in the fifth (26.1 -> 26.4 deg). It is a diagnostic
+        row; it does not take part in selection.
+        """
         if (
             not depth_unconstrained(event)
-            or state.get("status") != "experimental"
             or not focal
             or focal.get("location", event_geometry(event)) != event_geometry(event)
         ):
             return None
-        chosen = next((r for r in candidates if r["id"] == state.get("representative")), None)
-        depth = (chosen or {}).get("centroid_depth_km")
-        if depth is None or not chosen.get("tensor_ned_nm"):
+        chosen = None
+        if state.get("status") == "experimental":
+            chosen = next((r for r in candidates if r["id"] == state.get("representative")), None)
+            if chosen is not None and (
+                chosen.get("centroid_depth_km") is None or not chosen.get("tensor_ned_nm")
+            ):
+                return None
+        source = chosen or borrowed_centroid(candidates)
+        if source is None:
             return None
+        depth = source["centroid_depth_km"]
         observations = [
             row for row in focal.get("observations") or [] if row.get("polarity") in (-1, 1)
         ]
-        key = fingerprint(
-            [event_geometry(event), depth, [(r.get("id"), r["polarity"]) for r in observations]]
-        )
+        # Only the ray solution is reusable. Selection and the reference tensor
+        # may change between job stages even when the centroid stays fixed.
+        key = fingerprint([event_geometry(event), event.get("region"), depth, observations])
         if key not in self.centroid_cache:
             result = solve(at_depth(observations, event, depth))
             row = dict(
@@ -1266,7 +1554,6 @@ class AdaptiveCMT:
                 ray_depth_km=float(depth),
             )
             if result.get("tensor_ned"):
-                angle = kagan(np.asarray(result["tensor_ned"]), np.asarray(chosen["tensor_ned_nm"]))
                 row.update(
                     tensor_ned_nm=result["tensor_ned"],
                     nodal_planes=[
@@ -1276,12 +1563,20 @@ class AdaptiveCMT:
                     misfit=result.get("misfit"),
                     tensor_spread_deg=result.get("tensor_spread_deg"),
                     quality_grade=result.get("quality_grade"),
-                    representative_kagan_deg=angle,
                 )
             if len(self.centroid_cache) > 256:
                 self.centroid_cache.clear()
             self.centroid_cache[key] = row
-        return dict(self.centroid_cache[key])
+        row = dict(
+            self.centroid_cache[key],
+            ray_depth_source=source["id"],
+            ray_depth_borrowed=chosen is None,
+        )
+        if chosen is not None and row.get("tensor_ned_nm"):
+            row["representative_kagan_deg"] = kagan(
+                np.asarray(row["tensor_ned_nm"]), np.asarray(chosen["tensor_ned_nm"])
+            )
+        return row
 
     def tick(self, kind, now=None):
         if self.stopping or not self.settings.adaptive_cmt_enabled or kind not in self.kinds():

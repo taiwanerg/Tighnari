@@ -135,6 +135,7 @@ research/          Archived research summaries
 - **W-phase** — Kanamori, H., & Rivera, L. (2008). Source inversion of W phase. *Geophys. J. Int.*, 175(1), 222–238; [ga-wphase](https://github.com/GeoscienceAustralia/ga-wphase)
 - **Green's functions** — Wang, R. (1999). *Bull. Seismol. Soc. Am.*, 89(3), 733–741 ([QSEIS](https://git.pyrocko.org/pyrocko/fomosto-qseis)); [Pyrocko global stores](https://gf.pyrocko.org/gfws/static/stores/global_20s_shallow/)
 - **Design references** (independent implementations) — [Early-est](https://doi.org/10.5194/nhess-15-2019-2015), [FilterPicker](https://doi.org/10.1785/gssrl.83.3.531), [GlobalQuake](https://github.com/xspanger3770/GlobalQuake)
+- **QuakeNeko** (YuYu1015 / ExpTech, [GitHub](https://github.com/ExpTechTW/QuakeNeko), AGPL-3.0) — channel QC ported from `qc.rs`; the AQUA-style regional CMT follows its `cmt.rs`; the TW-PS-H14 grid and the 3-D travel-time bend correction come from its assets and fast-marching tables; post-location rescan and association re-search follow its design. Details in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Data
 

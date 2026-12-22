@@ -24,6 +24,7 @@ def main():
         None,
         regional_cmt_store=request["regional_store"],
         adaptive_global_store=request["global_store"],
+        wphase_centroid=request.get("wphase_centroid", False),
     )
     worker = AdaptiveCMT(settings, None, None)
     inputs = [(provider, Path(wave), Path(xml)) for provider, wave, xml in request["inputs"]]

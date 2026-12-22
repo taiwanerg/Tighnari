@@ -56,6 +56,51 @@ def automatic_event(event):
     return event
 
 
+def _ml_record(event):
+    for row in event.get("magnitudes") or []:
+        if row.get("type") == "ML":
+            if not row.get("method") and event.get("magnitude_type") == "ML":
+                return dict(row, method=event.get("magnitude_method"))
+            return row
+    if event.get("magnitude_type") == "ML":
+        return dict(
+            type="ML",
+            value=event.get("magnitude"),
+            method=event.get("magnitude_method"),
+            count=event.get("magnitude_count"),
+        )
+    return {}
+
+
+def is_highpass_ml(row):
+    return bool(row.get("highpass_hz") or (row.get("method") or "").endswith("Hz-fallback"))
+
+
+def preserve_normal_ml(event, prior):
+    """Keep the previous automatic ML when a revision offers only a filtered estimate."""
+    if not is_highpass_ml(_ml_record(event)):
+        return
+    source = prior.get("automatic_magnitude") or prior
+    old = _ml_record(source)
+    if old.get("value") is None or is_highpass_ml(old):
+        return
+    # Retain the measurement's origin when the new location differs.
+    kept = deepcopy(old)
+    if prior.get("revision") is not None:
+        kept.setdefault("source_revision", prior["revision"])
+    event["magnitudes"] = [kept] + [m for m in event.get("magnitudes", []) if m.get("type") != "ML"]
+    if event.get("magnitude_type", "ML") == "ML":
+        event.update(
+            magnitude=old["value"],
+            magnitude_type="ML",
+            magnitude_method=old.get("method") or source.get("magnitude_method"),
+            magnitude_count=old.get("count", source.get("magnitude_count")),
+            magnitude_saturation=old.get(
+                "saturation_risk", prior.get("magnitude_saturation", False)
+            ),
+        )
+
+
 def with_review(event, review):
     event = automatic_event(event)
     event["review"] = dict(review)

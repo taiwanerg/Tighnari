@@ -1,4 +1,4 @@
-import { $, fmt, time, node, get, map, grade, reviewLabel, depthText, intensityBadge } from "./common.js?v=20261216-depth-bound";
+import { $, fmt, time, node, get, map, grade, reviewLabel, depthText, intensityBadge } from "./common.js?v=20261221-depth-mechanism";
 let data = null, page = 0, selected = null, requestVersion = 0, baseView = null, limits = null;
 const pageSize = 30, svg = $("records-map"), NS = "http://www.w3.org/2000/svg";
 const taiwanDate = (date = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);

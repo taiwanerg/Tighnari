@@ -27,7 +27,7 @@ from .intensity_plot import (
     label_color,
     short_label,
 )
-from .records import depth_label, finite
+from .records import MECHANISM_SUFFIX, depth_label, finite
 from .reporting import (
     ROOT,
     _REPORT_LOCKS,
@@ -611,6 +611,9 @@ ROW_WORD = 0.8
 
 def _value_runs(text):
     """(text, scale) runs: digits at full size, a unit or prefix word smaller."""
+    if text.endswith(MECHANISM_SUFFIX):
+        # "約 19 km（機制解）": the source note is set like the unit.
+        return _value_runs(text[: -len(MECHANISM_SUFFIX)]) + [(MECHANISM_SUFFIX, ROW_SMALL)]
     runs = []
     for i, part in enumerate(text.split(" ")):
         if any(c.isdigit() for c in part):

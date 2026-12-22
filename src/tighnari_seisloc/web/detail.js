@@ -1,6 +1,6 @@
-import { $, fmt, time, node, get, magnitude, map, drawWave, waveAmplitude, reviewLabel, depthDetailText, intensityBadge } from "./common.js?v=20261216-depth-bound";
+import { $, fmt, time, node, get, magnitude, map, drawWave, waveAmplitude, reviewLabel, depthDetailText, intensityBadge } from "./common.js?v=20261221-depth-mechanism";
 import { mountSection } from "./section.js?v=20261216-reset";
-import { agreementText, jobLines, mechanismCard, reasonLabel, selectionSummary } from "./mechanisms.js?v=20261216-depth-bound";
+import { motionReasons, agreementText, jobLines, mechanismCard, reasonLabel, selectionSummary } from "./mechanisms.js?v=20261221-aqua-fallback";
 const id = decodeURIComponent(location.pathname.split("/").pop()),
   base = "/api/earthquakes/" + encodeURIComponent(id);
 let event = null,
@@ -219,6 +219,59 @@ async function load(refreshHistory = true) {
       review.magnitude_override != null ? "ML 已由管理員手動修訂。" : "", review.comment || ""].filter(Boolean).join("\n");
     $("review-notice").textContent = reviewText;
     $("review-notice").hidden = !reviewText;
+    const landslide = event.source_type?.label === "possible_landslide";
+    $("source-type-notice").textContent = landslide
+      ? "自動判斷為疑似山崩：訊號緩慢增強、以低頻為主、能量集中在推估位置附近，不像一般斷層地震。" +
+        "位置、深度與規模仍以地震方法計算，僅供參考。"
+      : "";
+    $("source-type-notice").hidden = !landslide;
+    const overlap = event.flags?.overlap;
+    const overlapOthers = (overlap?.others || [])
+      .map((o) => `${time(o.origin)} ML ${fmt(o.magnitude, 1)}`).join("、");
+    $("overlap-notice").textContent = overlap?.flagged
+      ? `規模可能受其他地震影響：${overlap.stations_used} 個規模測站中有 ${overlap.stations_affected} 站，` +
+        `量測時段內有另一地震（${overlapOthers}）的震波，ML 可能偏大。`
+      : "";
+    $("overlap-notice").hidden = !overlap?.flagged;
+    const cwa = event.cwa_report;
+    $("cwa-notice").replaceChildren();
+    if (cwa) {
+      const parts = [
+        cwa.number ? `第 ${cwa.number} 號` : "",
+        `規模 ${fmt(cwa.magnitude, 1)}`,
+        `深度 ${fmt(cwa.depth_km, 1)} km`,
+        cwa.place,
+      ].filter(Boolean);
+      $("cwa-notice").append(
+        `已自動匹配 CWA 報告（${cwa.dataset_name}）：${parts.join("、")}。` +
+          `與本事件時間差 ${fmt(cwa.dt_s, 1)} 秒、震央相距 ${fmt(cwa.distance_km, 1)} km。`,
+      );
+      if (cwa.url?.startsWith("https://scweb.cwa.gov.tw/")) {
+        const link = document.createElement("a");
+        link.href = cwa.url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "CWA 報告頁";
+        $("cwa-notice").append(" ", link);
+      }
+      const dyfi = cwa.dyfi;
+      if (dyfi) {
+        const grade = dyfi.max_grade ? `，最大 ${dyfi.max_grade} 級` : "";
+        $("cwa-notice").append(
+          document.createElement("br"),
+          `TWERG DYFI：${dyfi.total} 筆回報（有感 ${dyfi.felt}）、${dyfi.towns} 鄉鎮${grade}。`,
+        );
+        if (dyfi.url?.startsWith("https://www.twerg.org/")) {
+          const link = document.createElement("a");
+          link.href = dyfi.url;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = "TWERG 體感回報";
+          $("cwa-notice").append(" ", link);
+        }
+      }
+    }
+    $("cwa-notice").hidden = !cwa;
     const compact = Boolean(event.summary_only);
     for (const selector of ["#phases", "#magnitudes", "#waveforms", "#revisions", "#depth-chart", "#depth-note", "#depth-diagnostics-title", ".map-view-control"])
       document.querySelector(selector).hidden = compact;
@@ -277,6 +330,8 @@ async function load(refreshHistory = true) {
         depthDetailText(event),
       ],
       ["品質等級", event.quality_grade || "D"],
+      ...(landslide ? [["事件類型", "疑似山崩（自動判斷）"]] : []),
+      ...(cwa ? [["CWA 報告", `已自動匹配 CWA 報告 · 規模 ${fmt(cwa.magnitude, 1)} · 深度 ${fmt(cwa.depth_km, 1)} km`]] : []),
       ["定位資料", `${event.count} 站 / ${event.phase_count || 0} 相位`],
       [
         "RMS / 方位缺口",
@@ -353,7 +408,6 @@ async function load(refreshHistory = true) {
     $("first-motion-role").textContent = preferredMechanism === "first_motion" ? "主圖代表解" : "";
     $("mechanism-section").hidden = !fm;
     if (fm) {
-      $("mechanism-report").src = base + "/mechanism-image?revision=" + event.revision + "&v=20261127-best-fit-v1";
       const fmReasons = fm.reasons || [];
       $("mechanism-note").textContent =
         "P 波初動自動判讀，未經人工覆核。" + (fmReasons.length ? fmReasons.join("、") + "。" : "");
@@ -451,17 +505,6 @@ async function load(refreshHistory = true) {
         used: "採用", conflicting_polarities: "同站極性衝突", not_independent: "未通過獨立站篩選", waveform_quality: "波形品質",
         measurement_rejected: "未通過判讀", geometry_rejected: "未通過走時檢查", no_waveform: "無波形",
       };
-      const reasons = {
-        clipped: "波形截波", response_uncorrected: "儀器響應未校正",
-        vertical_orientation_unverified: "垂直方向未確認", insufficient_window: "波形時窗不足",
-        gap_or_nonfinite: "波形缺口或無效樣本", no_p_travel_time: "無預測 P 到時",
-        no_p_before_s: "搜尋時窗未避開 S 波", no_coincident_p_onset: "兩頻帶未同時檢出首波",
-        repick_timing_disagreement: "候選到時分歧", polarity_probability_low: "極性證據不足",
-        polarity_methods_disagree: "兩種判讀的極性相反", p_residual_exceeds_one_second: "P 殘差超過 1 秒",
-        pre_P_baseline_ramp: "P 波前有基線斜坡", pre_P_baseline_step: "P 波前有基線跳階",
-        P_window_linear_ramp: "P 波時窗有線性斜坡", P_window_level_step: "P 波時窗有跳階",
-        sample_rate_unsupported: "取樣率不足", same_site_polarity_conflict: "同站或共址觀測方向相反",
-      };
       $("gdms-polarity-summary").textContent =
         "GDMS 逐站初動診斷 · " + gdms.stations + " 站，採用 " +
         (gdms.dispositions.used || 0) + " 站";
@@ -475,7 +518,7 @@ async function load(refreshHistory = true) {
           const sign = row.disposition === "used" ? (row.polarity > 0 ? " ↑" : " ↓") : "";
           return [row.id, offset(row.original_time), offset(evidence?.refined_time ?? row.refined_time),
             p ? [p.up, p.down, p.unresolved].map((v) => Math.round(100 * v) + "%").join(" / ") : "—",
-            (labels[row.disposition] || row.disposition) + sign, (row.reasons || []).map((reason) => reasons[reason] || reason).join(" · ")];
+            (labels[row.disposition] || row.disposition) + sign, (row.reasons || []).map((reason) => motionReasons[reason] || reason).join(" · ")];
         }));
     }
     depthChart();
@@ -492,7 +535,7 @@ async function load(refreshHistory = true) {
 let researchKey = "",
   researchRequest = null,
   researchPick = "";
-// The map footer draws the research pick, so a new pick must reload the map image.
+// Refresh both images even when a method keeps its ID but its result changes.
 function setResearchPick(pick) {
   if (pick === researchPick) return;
   researchPick = pick;
@@ -531,7 +574,7 @@ async function loadResearch() {
   if (!data || !data.candidates?.length || data.revision !== event.revision) return hideResearch();
   $("research-section").hidden = false;
   refreshTabs();
-  setResearchPick(data.selection.representative || "");
+  setResearchPick(data.mechanism_image_tag || data.selection.representative || "");
   const key = JSON.stringify(data);
   if (key === researchKey) return;
   researchKey = key;
@@ -546,8 +589,10 @@ async function loadResearch() {
     .sort((a, b) => (b.id === representative) - (a.id === representative));
   const others = current.filter((row) => !row.passed);
   const card = (row) => {
-    const element = mechanismCard(row, imageBase);
+    const element = mechanismCard(row, imageBase, data.selection);
     if (row.id === representative) element.classList.add("representative");
+    if (row.id === event.preferred_mechanism)
+      element.append(node("strong", {}, "主圖代表解 " + (event.mechanism_grade || "")));
     return element;
   };
   const agreement = agreementText(data.agreement);
@@ -621,6 +666,11 @@ function updateMapView() {
   if (!event) return;
   const url = base + "/image?revision=" + event.revision + "&view=" + $("map-view").value +
     (researchPick && !$("revision").value ? "&research=" + encodeURIComponent(researchPick) : "");
+  if (event.focal_mechanism) {
+    const image = base + "/mechanism-image?revision=" + event.revision + "&v=6&research=" +
+      encodeURIComponent($("revision").value ? "" : researchPick);
+    if ($("mechanism-report").getAttribute("src") !== image) $("mechanism-report").src = image;
+  }
   $("report").src = url;
   $("download-image").href = url;
   // The social card is always PNG; the report keeps the server's own filename.

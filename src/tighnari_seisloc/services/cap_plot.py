@@ -2,6 +2,7 @@
 
 from PIL import Image, ImageDraw
 
+from ..processing.cmt import DT
 from .mechanism_plot import beachball
 from .reporting import font
 
@@ -92,9 +93,17 @@ def fit_image(row, path, *, limit=20):
                 trace["observed"],
                 trace["synthetic"],
             )
+            duration = (len(trace["observed"]) - 1) * DT
+            draw.text(
+                (x + 8, y + ROW_HEIGHT - 6),
+                f"0–{duration:g} s",
+                font=font(12),
+                fill="#555555",
+                anchor="lb",
+            )
             draw.text(
                 (x + CELL_WIDTH - 10, y + ROW_HEIGHT - 6),
-                f"{trace['shift_s']:+.0f} s",
+                f"時移 {trace['shift_s']:+g} s",
                 font=font(12),
                 fill="#888888",
                 anchor="rb",

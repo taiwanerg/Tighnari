@@ -1,6 +1,6 @@
 """Configuration precedence: process environment, .env, then defaults."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import re
 from pathlib import Path
@@ -92,6 +92,29 @@ class Settings:
     location_gate: str = "fixed"
     # Re-solve hypotheses that lose arrivals to a better event.
     association_research: bool = True
+    # Annotate located events as earthquake / possible landslide (processing/source_type.py).
+    source_type: bool = False
+    # Flag events whose ML may have measured another event (processing/event_flags.py).
+    event_flags: bool = False
+    # Drop dead or railed live channels before picking (processing/channel_qc.py).
+    channel_qc: bool = False
+    # Cancel weak live events inside USGS teleseismic windows (services/teleseismic_guard.py).
+    teleseismic_guard: bool = False
+    # Cancel the later of two live copies of one earthquake (services/store.py).
+    duplicate_merge: bool = False
+    # Poll CWA felt reports and match them to live events (services/cwa_reports.py).
+    cwa_reports: bool = False
+    cwa_api_key: str = field(default="", repr=False)  # private; TIGHNARI_CWA_API_KEY in .env
+    # Keep TWERG DYFI felt-report summaries for CWA reports (services/twerg_dyfi.py).
+    twerg_dyfi: bool = False
+    teleseismic_qc: bool = False
+    candace: bool = False
+    candace_auto: bool = False
+    mechanism_consensus: bool = False
+    wphase_centroid: bool = False
+    focal_extension: bool = False
+    # Retry ML with a 1 Hz high-pass when fewer than three sites pass (processing/magnitude.py).
+    ml_highpass_fallback: bool = False
 
     @classmethod
     def read(cls, root=None):
@@ -145,4 +168,22 @@ class Settings:
             config.get("STATION_TERMS", "true").lower() in ("1", "true", "yes"),
             "mad" if config.get("LOCATION_GATE", "fixed").lower() == "mad" else "fixed",
             config.get("ASSOCIATION_RESEARCH", "true").lower() in ("1", "true", "yes"),
+            config.get("SOURCE_TYPE", "false").lower() in ("1", "true", "yes"),
+            config.get("EVENT_FLAGS", "false").lower() in ("1", "true", "yes"),
+            config.get("CHANNEL_QC", "false").lower() in ("1", "true", "yes"),
+            config.get("TELESEISMIC_GUARD", "false").lower() in ("1", "true", "yes"),
+            config.get("DUPLICATE_MERGE", "false").lower() in ("1", "true", "yes"),
+            config.get("CWA_REPORTS", "false").lower() in ("1", "true", "yes"),
+            config.get("CWA_API_KEY", ""),
+            config.get("TWERG_DYFI", "false").lower() in ("1", "true", "yes"),
+            teleseismic_qc=config.get("TELESEISMIC_QC", "false").lower() in ("1", "true", "yes"),
+            candace_auto=config.get("CANDACE_AUTO", "false").lower() in ("1", "true", "yes"),
+            mechanism_consensus=config.get("MECHANISM_CONSENSUS", "false").lower()
+            in ("1", "true", "yes"),
+            candace=config.get("CANDACE_AUTO", "false").lower() in ("1", "true", "yes")
+            or config.get("CANDACE", "false").lower() in ("1", "true", "yes"),
+            focal_extension=config.get("FOCAL_EXTENSION", "false").lower() in ("1", "true", "yes"),
+            wphase_centroid=config.get("WPHASE_CENTROID", "false").lower() in ("1", "true", "yes"),
+            ml_highpass_fallback=config.get("ML_HIGHPASS_FALLBACK", "false").lower()
+            in ("1", "true", "yes"),
         )

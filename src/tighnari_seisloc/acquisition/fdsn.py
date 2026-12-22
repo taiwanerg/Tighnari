@@ -13,6 +13,11 @@ from .earthscope_auth import authorize
 from .stations import INVENTORY_BOUNDS, select_stations
 
 LOG = logging.getLogger(__name__)
+# Velocity families, in calibration preference order. SH (short period, e.g.
+# JP.JMJ2 on Miyakojima) comes after the broadband and EH families so a site
+# that also has those keeps them; HN is the last resort.
+FAMILIES = ("BH", "HH", "EH", "SH", "HN")
+CHANNELS = ",".join(f + "?" for f in FAMILIES)
 PROVIDERS = {"earthscope": "https://service.earthscope.org", "geofon": "https://geofon.gfz.de"}
 _RESPONSE_LOCK = Lock()
 _RESPONSES_SEEN = set()
@@ -95,7 +100,7 @@ def discover(start, end, directory, limit=60):
     south, north, west, east = INVENTORY_BOUNDS
     rows, errors = [], []
     for provider, base in PROVIDERS.items():
-        cache = directory / f"{provider}-stations-taiwan-assisted-v1.json"
+        cache = directory / f"{provider}-stations-taiwan-assisted-v3.json"
         try:
             if cache.exists():
                 rows.extend(json.loads(cache.read_text()))
@@ -107,7 +112,7 @@ def discover(start, end, directory, limit=60):
                 maxlatitude=north,
                 minlongitude=west,
                 maxlongitude=east,
-                channel="BH?,HH?,HN?,EH?",
+                channel=CHANNELS,
                 level="channel",
                 includerestricted=False,
             )
@@ -133,15 +138,21 @@ def discover(start, end, directory, limit=60):
     return select_stations(rows, limit), errors
 
 
-def calibrated_records(stream, inventory, provider=""):
-    """Produce velocity traces, splitting gaps instead of interpolating across them."""
+def calibrated_records(stream, inventory, provider="", qc=False, *, teleseismic_qc=False):
+    """Produce velocity traces, splitting gaps instead of interpolating across them.
+
+    With qc, a Z segment whose raw counts look dead or railed is dropped
+    (processing/channel_qc.py) and the station falls through to its next
+    instrument; other issues are only recorded in the record's metadata.
+    """
     from obspy import Stream
+    from ..processing import channel_qc
 
     records, errors = [], []
     sites = sorted({(t.stats.network, t.stats.station) for t in stream})
     for net, sta in sites:
         selected = False
-        for prefix in ("BH", "HH", "EH", "HN"):
+        for prefix in FAMILIES:
             locations = sorted(
                 {
                     t.stats.location
@@ -158,6 +169,23 @@ def calibrated_records(stream, inventory, provider=""):
                 for zraw in zs:
                     if len(zraw) / zraw.stats.sampling_rate < 20:
                         continue
+                    qc_issue = None
+                    if qc:
+                        qc_issue, qc_metrics = channel_qc.inspect(
+                            np.ma.filled(zraw.data, np.nan),
+                            zraw.stats.sampling_rate,
+                            zraw.stats.channel,
+                        )
+                        if qc_issue in channel_qc.EXCLUDING:
+                            errors.append(
+                                dict(
+                                    station=zraw.id,
+                                    error=qc_issue,
+                                    stage="qc",
+                                    qc=qc_metrics,
+                                )
+                            )
+                            continue
                     start, end = zraw.stats.starttime, zraw.stats.endtime
                     part = group.copy().trim(start, end, nearest_sample=True).split()
                     full = len(part) == 3 and not part.get_gaps()
@@ -238,6 +266,16 @@ def calibrated_records(stream, inventory, provider=""):
                                     clipped_components=clipped_channels,
                                     vertical_clipped=bool(vertical_clipped),
                                     raw_clip_version=2,
+                                    **(
+                                        dict(long_period=channel_qc.long_period(zraw.data, rate))
+                                        if teleseismic_qc
+                                        else {}
+                                    ),
+                                    **(
+                                        dict(qc_issue=qc_issue, qc_version=channel_qc.VERSION)
+                                        if qc
+                                        else {}
+                                    ),
                                 ),
                             )
                         )
@@ -270,7 +308,7 @@ def fetch_station(row, start, end, directory):
         inv = client.get_stations(
             network=row["network"],
             station=row["station"],
-            channel="BH?,HH?,HN?,EH?",
+            channel=CHANNELS,
             starttime=UTCDateTime(start),
             endtime=UTCDateTime(end),
             level="response",
@@ -280,7 +318,7 @@ def fetch_station(row, start, end, directory):
             row["network"],
             row["station"],
             "*",
-            "BH?,HH?,HN?,EH?",
+            CHANNELS,
             UTCDateTime(start),
             UTCDateTime(end),
         )

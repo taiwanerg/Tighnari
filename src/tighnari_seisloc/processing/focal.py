@@ -185,16 +185,22 @@ def polarity_agreement(moment, focal, event, depth_km=None):
         observations = at_depth(observations, event, depth_km)
     else:
         depth_km = None
-    if len(observations) < POLARITY_CHECK_MIN:
-        return dict(status="insufficient_data", count=len(observations))
-    azimuth = np.deg2rad([row["azimuth"] for row in observations])
-    theta = np.deg2rad([row["takeoff"] for row in observations])
-    rays = np.column_stack(
-        [np.sin(theta) * np.cos(azimuth), np.sin(theta) * np.sin(azimuth), np.cos(theta)]
+    if not observations:
+        return dict(status="insufficient_data", count=0)
+    loss = _sign_losses(moment / scale, observations)
+    counts = dict(
+        matched=int((loss == 0).sum()),
+        nodal=int((loss == 0.5).sum()),
+        mismatched=int((loss == 1).sum()),
     )
-    amplitude = np.einsum("ni,ij,nj->n", rays, moment / scale, rays)
-    signs = np.array([row["polarity"] for row in observations])
-    loss = np.where(np.abs(amplitude) < 0.05, 0.5, (amplitude * signs < 0).astype(float))
+    if len(observations) < POLARITY_CHECK_MIN:
+        # Descriptive counts only. Never enter the conflict or consistency vote.
+        return dict(
+            status="insufficient_data",
+            count=len(observations),
+            **counts,
+            **({"ray_depth_km": float(depth_km)} if depth_km is not None else {}),
+        )
     misfit = float(loss.mean())
     status = (
         "consistent"
@@ -206,12 +212,91 @@ def polarity_agreement(moment, focal, event, depth_km=None):
     check = dict(
         status=status,
         count=len(observations),
+        **counts,
         misfit=misfit,
         discordant=[row["id"] for row, value in zip(observations, loss) if value == 1],
     )
     if depth_km is not None:
         check["ray_depth_km"] = float(depth_km)
+    if status == "conflict":
+        alternative = _alternative_check(moment / scale, observations, event, depth_km)
+        if alternative is not None:
+            check["alternative_rays"] = alternative
+            if alternative["misfit"] <= POLARITY_CONFLICT:
+                # The veto must not hinge on the ray model (2026-12-21 replay).
+                check.update(status="mixed", ray_model_sensitive=True)
     return check
+
+
+def _sign_losses(moment, observations):
+    """0 for a matching sign, 1 for a mismatch, 0.5 within the near-nodal band."""
+    azimuth = np.deg2rad([row["azimuth"] for row in observations])
+    theta = np.deg2rad([row["takeoff"] for row in observations])
+    rays = np.column_stack(
+        [np.sin(theta) * np.cos(azimuth), np.sin(theta) * np.sin(azimuth), np.cos(theta)]
+    )
+    amplitude = np.einsum("ni,ij,nj->n", rays, moment, rays)
+    signs = np.array([row["polarity"] for row in observations])
+    return np.where(np.abs(amplitude) < 0.05, 0.5, (amplitude * signs < 0).astype(float))
+
+
+# The Wu (2007) model is a velocity gradient without a Moho, so it never predicts Pn.
+# Offshore, where the crust thins, the first arrival at Taiwan stations can be Pn and
+# leaves the source downward. On the 57-event archive and the 2026-11-16..12-21 host
+# events, 4 passed candidates were vetoed by a conflict that vanished with iasp91
+# first-arrival rays; all 4 were within 12.3 deg of AutoBATS/RMT. Conflicts under
+# both models (5 candidates) had a median of 57 deg.
+ALTERNATIVE_RAY_MODEL = "iasp91"
+
+
+@lru_cache(maxsize=1)
+def _alternative_model():
+    from obspy.taup import TauPyModel
+
+    return TauPyModel(ALTERNATIVE_RAY_MODEL)
+
+
+def _alternative_check(moment, observations, event, depth_km):
+    """Misfit of the same tensor with first-arrival rays in the alternative model."""
+    from obspy.geodetics import gps2dist_azimuth, kilometers2degrees
+
+    depth = event.get("depth_km") if depth_km is None else depth_km
+    if depth is None or any("lat" not in row or "lon" not in row for row in observations):
+        return None
+    model = _alternative_model()
+    rows = []
+    for row in observations:
+        meters, azimuth, _ = gps2dist_azimuth(event["lat"], event["lon"], row["lat"], row["lon"])
+        arrivals = model.get_travel_times(
+            max(0.01, float(depth)), kilometers2degrees(meters / 1000), phase_list=["p", "P", "Pn"]
+        )
+        if not arrivals:
+            return None
+        first = min(arrivals, key=lambda arrival: arrival.time)
+        rows.append(dict(row, azimuth=azimuth, takeoff=float(first.takeoff_angle)))
+    misfit = float(_sign_losses(moment, rows).mean())
+    return dict(model=ALTERNATIVE_RAY_MODEL, misfit=misfit, ray_depth_km=float(depth))
+
+
+def motion_summary(focal):
+    """Count independent signs separately from instrument-level rejection reasons."""
+    obs = [r for r in (focal.get("observations") or []) if r.get("polarity") in (-1, 1)]
+    az = sorted(r["azimuth"] % 360 for r in obs if r.get("azimuth") is not None)
+    out = dict(up=sum(r["polarity"] == 1 for r in obs), down=sum(r["polarity"] == -1 for r in obs))
+    if az and len(az) == len(obs):
+        out["gap_deg"] = float(np.diff([*az, az[0] + 360]).max())
+    records = [r for r in (focal.get("refinement_diagnostics") or []) if r.get("timing_source_id")]
+    if records:
+        out["timed_records"] = len(records)
+        out["rejections"] = dict(
+            Counter(
+                reason
+                for row in records
+                if row.get("disposition") != "used"
+                for reason in row.get("reasons") or []
+            ).most_common()
+        )
+    return out
 
 
 def leave_one_site(result):

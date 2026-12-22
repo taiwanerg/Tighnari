@@ -15,9 +15,9 @@ Pyrocko.
 
 import numpy as np
 
-from .cmt import BEFORE, DT, from_coefficients, moment_magnitude, nodal_planes
+from .cmt import BEFORE, DT, from_coefficients, kagan, moment_magnitude, nodal_planes
 
-VERSION = "aqua-cmt-tighnari-v1"
+VERSION = "aqua-cmt-tighnari-v2"
 STANDARD_BAND = (0.02, 0.05)
 LONG_BAND = (0.01, 0.05)
 HIGHER_BAND = (0.05, 0.10)
@@ -78,23 +78,19 @@ def component_mask(stations, data, window_s):
         tp = np.hypot(site["distance_km"], site.get("depth_km", 10.0)) / 6.5
         lo, hi = round((BEFORE - 50) / DT), round((BEFORE + tp - 3) / DT)
         if hi - lo < round(20 / DT):
-            mask[i] = True
             continue
         noise = np.sqrt(np.mean(data[i, :, lo:hi] ** 2, axis=-1))
         rms = np.sqrt(np.mean(data[i, :, signal] ** 2, axis=-1))
-        mask[i] = (noise <= 0) | (rms >= SNR_MIN * noise)
+        mask[i] = (noise > 0) & np.isfinite(rms) & (rms >= SNR_MIN * noise)
     return mask
 
 
 def amplitude_screen(stations, data, mask, window_s, keep):
     """Drop stations whose peak amplitude is off the median log-amp/log-distance line by 3x."""
     signal = slice(round(BEFORE / DT), round((BEFORE + window_s) / DT))
-    amps = np.array(
-        [
-            np.max(np.abs(data[i, mask[i], signal]), initial=0.0) if mask[i].any() else 0.0
-            for i in keep
-        ]
-    )
+    # Exclude sites with no usable component even if too few remain to fit a slope.
+    keep = [i for i in keep if mask[i].any()]
+    amps = np.array([np.max(np.abs(data[i, mask[i], signal]), initial=0.0) for i in keep])
     x = np.log10(np.maximum([stations[i]["distance_km"] for i in keep], 5.0))
     ok = amps > 0
     if ok.sum() < 6:
@@ -124,10 +120,13 @@ def search(data, mask, keep, grids, window_s, shifts=SHIFTS_S):
     window = round(window_s / DT)
     obs = data[keep][:, :, round(BEFORE / DT) : round(BEFORE / DT) + window]
     weights = mask[keep][:, :, None].astype(float)
-    obs = obs * weights
+    obs = np.where(weights, obs, 0.0)
     energy = float(np.sum(obs**2))
+    if not np.isfinite(energy) or energy <= 0:
+        return None
     best = None
     for (north, east), (depths, bank) in grids.items():
+        profile = {}
         sub = bank[:, keep]
         for shift in shifts:
             g = _windowed(sub, shift, window) * weights[None, ..., None]
@@ -141,8 +140,13 @@ def search(data, mask, keep, grids, window_s, shifts=SHIFTS_S):
                     continue
                 misfit = energy - 2 * m @ rhs[k] + m @ gram[k] @ m
                 vr = 1 - misfit / energy
+                if not np.isfinite(vr):
+                    continue
+                if depth not in profile or vr > profile[depth]:
+                    profile[depth] = float(vr)
                 if best is None or vr > best["vr"]:
                     best = dict(
+                        profile=profile,
                         vr=float(vr),
                         coefficients=m,
                         north_km=north,
@@ -222,20 +226,129 @@ def grade(n_stations, vr, gap):
     return letter
 
 
+def stability(stations, used, mask, last, grid, tensor):
+    """Refit the five coefficients at the selected centroid and shift.
+
+    This measures influence conditional on the full-data selection. Never expose it
+    as independent validation VR or use it to choose the preferred mechanism.
+    """
+    obs = last["obs"].reshape(len(used), -1)
+    k = last["depth_index"]
+    bank = _windowed(grid[k : k + 1, used], last["shift_s"], last["obs"].shape[2])[0]
+    design = (bank * mask[used, :, None, None]).reshape(len(used), -1, 5)
+    indices = np.arange(len(used))
+    sectors = np.array([int(stations[i]["azimuth"] % 360 // 60) for i in used])
+    reference = moment_magnitude(eigen_moment(tensor))
+    result = {}
+    for name, labels in (("site", indices), ("sector", sectors)):
+        rotations, changes, errors, powers, omitted = [], [], [], [], []
+        for label in np.unique(labels):
+            test = labels == label
+            if (~test).sum() < MIN_INPUTS:
+                continue
+            try:
+                m, _, rank, _ = np.linalg.lstsq(
+                    design[~test].reshape(-1, 5), obs[~test].ravel(), rcond=None
+                )
+            except np.linalg.LinAlgError:
+                continue
+            if rank < 5 or not np.isfinite(m).all():
+                continue
+            trial = from_coefficients(m)
+            angle = kagan(tensor, trial)
+            if angle is None:
+                continue
+            rotations.append(angle)
+            omitted.append(stations[used[label]]["id"] if name == "site" else int(label) * 60)
+            changes.append(abs(moment_magnitude(eigen_moment(trial)) - reference))
+            errors.append(float(np.sum((obs[test] - design[test] @ m) ** 2)))
+            powers.append(float(np.sum(obs[test] ** 2)))
+        entry = dict(attempted=len(np.unique(labels)), completed=len(rotations))
+        if rotations:
+            entry.update(
+                max_kagan_deg=max(rotations),
+                most_influential=omitted[int(np.argmax(rotations))],
+                max_delta_mw=max(changes),
+                conditional_vr_pct=100 * (1 - sum(errors) / sum(powers)),
+            )
+        result[name] = entry
+    return result
+
+
+def depth_probe(data, mask, used, last, depths, greens, window_s, tensor):
+    """Probe another 12 km on the open side at the same horizontal location."""
+    z = last["depth_km"]
+    edge = "shallow" if z == depths[0] else "deep" if z == depths[-1] else None
+    result = dict(range_km=[depths[0], depths[-1]], edge=edge)
+    # Maximize over shifts at each depth, keeping the winning horizontal grid point.
+    result["curve"] = [
+        dict(depth_km=d, vr_pct=100 * vr) for d, vr in sorted(last.get("profile", {}).items())
+    ]
+    if not edge:
+        return result
+    direction = -1 if edge == "shallow" else 1
+    steps = np.arange(DEPTH_STEP_KM, DEPTH_SPAN_KM + 1e-6, DEPTH_STEP_KM)
+    extra = tuple(sorted(float(d) for d in z + direction * steps if 2 <= d <= 100))
+    if not extra:
+        return dict(result, status="store_limit")
+    north, east = last["north_km"], last["east_km"]
+    try:
+        grid = {(north, east): (extra, greens(north, east, extra))}
+        fit = search(data, mask, used, grid, window_s)
+    except (ValueError, OSError, RuntimeError, np.linalg.LinAlgError):
+        return dict(result, status="unavailable")
+    if fit is None:
+        return dict(result, status="unavailable")
+    trial = from_coefficients(fit["coefficients"])
+    result["curve"].extend(
+        dict(depth_km=d, vr_pct=100 * vr, extended=True) for d, vr in fit["profile"].items()
+    )
+    result["curve"].sort(key=lambda row: row["depth_km"])
+    result.update(
+        status="tested",
+        extended_depth_km=fit["depth_km"],
+        delta_vr_pct=100 * (fit["vr"] - last["vr"]),
+        kagan_deg=kagan(tensor, trial),
+    )
+    if eigen_moment(trial) > 0:
+        result["mw"] = moment_magnitude(eigen_moment(trial))
+    return result
+
+
 def invert(event, stations, data, greens, *, band, window_s):
     """Run the AQUA refine loop; ``greens(north_km, east_km, depths)`` -> (D, S, 3, T, 5)."""
     eligible = [i for i, s in enumerate(stations) if MIN_DIST_KM <= s["distance_km"] <= MAX_DIST_KM]
-    if len(eligible) < MIN_INPUTS:
-        return dict(version=VERSION, status="insufficient", reason="stations", inputs=len(eligible))
-    mask = component_mask(stations, data, window_s)
+    mask = component_mask(stations, data, window_s) if eligible else None
+    active = sum(bool(mask[i].any()) for i in eligible)
+    counts = dict(inputs=len(eligible), snr_stations=active)
+    if active < MIN_INPUTS:
+        reason = "stations" if len(eligible) < MIN_INPUTS else "component_snr"
+        return dict(
+            version=VERSION, status="insufficient", reason=reason, station_count=active, **counts
+        )
     keep = amplitude_screen(stations, data, mask, window_s, eligible)
     if len(keep) < MIN_INPUTS:
         return dict(
-            version=VERSION, status="insufficient", reason="amplitude_screen", inputs=len(eligible)
+            version=VERSION,
+            status="insufficient",
+            reason="amplitude_screen",
+            station_count=len(keep),
+            **counts,
         )
     depths = search_depths(float(event["depth_km"]))
+    if not depths:
+        return dict(
+            version=VERSION,
+            status="insufficient",
+            reason="depth",
+            station_count=len(keep),
+            **counts,
+        )
+    # Filtering needs the complete traces, but the 25 cached banks only need
+    # the prefix through the latest possible end of the shifted fitting window.
+    stop = round(BEFORE / DT) + round(window_s / DT) - round(min(SHIFTS_S) / DT)
     grids = {
-        (north, east): (depths, greens(north, east, depths))
+        (north, east): (depths, greens(north, east, depths)[:, :, :, :stop, :].copy())
         for north in OFFSETS_KM
         for east in OFFSETS_KM
     }
@@ -254,13 +367,23 @@ def invert(event, stations, data, greens, *, band, window_s):
             break
         keep = survivors
     if last is None:
-        return dict(version=VERSION, status="failed", inputs=len(eligible))
+        return dict(version=VERSION, status="failed", station_count=0, **counts)
     tensor = from_coefficients(last["coefficients"])
     m0 = eigen_moment(tensor)
+    if not np.isfinite(m0) or m0 <= 0:
+        return dict(version=VERSION, status="failed", station_count=0, **counts)
     frobenius = float(np.linalg.norm(tensor) / np.sqrt(2))
     gap = azimuth_gap([stations[i]["azimuth"] for i in used])
     station_vr, cc, ratio = _station_fits(last)
     quality = grade(len(used), last["vr"], gap)
+    checks = {}
+    if quality in ("A", "B"):
+        grid = grids[last["north_km"], last["east_km"]][1]
+        checks["stability"] = stability(stations, used, mask, last, grid, tensor)
+        del grid, grids
+        checks["depth_probe"] = depth_probe(
+            data, mask, used, last, depths, greens, window_s, tensor
+        )
     reference = event.get("magnitude")
     mw = moment_magnitude(m0)
     agrees = reference is None or abs(mw - reference) < 1.0
@@ -284,10 +407,12 @@ def invert(event, stations, data, greens, *, band, window_s):
         station_count=len(used),
         component_count=int(mask[used].sum()),
         azimuth_gap_deg=gap,
-        inputs=len(eligible),
+        **counts,
+        **checks,
         stations=[
             dict(
                 id=stations[i]["id"],
+                components="".join(c for c, ok in zip("ZRT", mask[i]) if ok),
                 distance_km=stations[i]["distance_km"],
                 azimuth=stations[i]["azimuth"],
                 vr=float(v),
@@ -313,7 +438,7 @@ def fixed_moment(stations, data, bank, tensor, *, window_s, shifts=SHIFTS_S, min
     keep = amplitude_screen(stations, data, mask, window_s, list(range(len(stations))))
     window = round(window_s / DT)
     begin = round(BEFORE / DT)
-    obs_all = data[:, :, begin : begin + window] * mask[:, :, None]
+    obs_all = np.where(mask[:, :, None], data[:, :, begin : begin + window], 0.0)
     for attempt in range(3):
         if len(keep) < min_stations:
             return None

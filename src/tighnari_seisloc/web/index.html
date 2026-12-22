@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#2c596b" />
     <title>Tighnari SeisLOC</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261127-about-v2" />
-    <link rel="modulepreload" href="/static/common.js?v=20261216-depth-bound" />
+    <link rel="stylesheet" href="/static/style.css?v=20261221-candace" />
+    <link rel="modulepreload" href="/static/common.js?v=20261221-depth-mechanism" />
     <link rel="preload" href="/geography/regional_land.geojson" as="fetch" crossorigin />
     <link rel="preload" href="/geography/taiwan_towns_display.geojson" as="fetch" crossorigin />
   </head>
@@ -78,6 +78,7 @@
             <span id="wave-status">等待 IRIS 資料</span>
           </div>
           <p id="picker-status" class="wave-note" role="status">等待相位辨識資料</p>
+          <p id="teleseismic-status" class="wave-note" role="status" hidden></p>
           <div class="wave-controls">
             <input id="search" aria-label="搜尋測站" placeholder="搜尋測站" />
             <select id="window" aria-label="波形時間窗">
@@ -130,6 +131,6 @@
     <footer class="page-footer">
       <span>僅供參考，地震資訊應以中央氣象署為準。本研究使用氣象署地震及地球物理資料管理系統的觀測資料，資料公開網址為https://gdms.cwa.gov.tw。</span>
     </footer>
-    <script type="module" src="/static/dashboard.js?v=20261216-depth-bound"></script>
+    <script type="module" src="/static/dashboard.js?v=20261221-candace-status"></script>
   </body>
 </html>

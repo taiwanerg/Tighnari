@@ -106,6 +106,20 @@ class FirstArrivalTable:
         ) + np.asarray(elevation_m) / 1000 / (5.8 if phase == "P" else 3.4)
 
 
+class Ak135(FirstArrivalTable):
+    """Regional-distance first arrivals for the global AK135 model."""
+
+    name = "ak135-first-arrival-v1"
+    label = "AK135 一維模型（初達波）"
+    table_version = f"{TABLE_VERSION}-ak135"
+
+    @classmethod
+    def taup(cls):
+        from obspy.taup import TauPyModel
+
+        return TauPyModel("ak135")
+
+
 class Iasp91(FirstArrivalTable):
     name = "iasp91-first-arrival-v1"
     label = "IASP91 一維模型（初達波）"

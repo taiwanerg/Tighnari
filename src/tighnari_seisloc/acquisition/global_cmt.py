@@ -268,9 +268,14 @@ def analyze(event, store_path, output, *, band=BAND, centroid=False):
         weights[i, 0, lo:hi] = 1
     offsets = [(0, 0)]
     if centroid:
-        offsets.extend(
-            (east, north) for east in (-30, 0, 30) for north in (-30, 0, 30) if east or north
-        )
+        # Keep the outer ring as a boundary check while allowing resolved nonzero shifts.
+        for radius in (15, 30):
+            offsets.extend(
+                (east, north)
+                for east in (-radius, 0, radius)
+                for north in (-radius, 0, radius)
+                if east or north
+            )
     geod = Geod(ellps="WGS84")
     trials = []
     for east, north in offsets:
@@ -298,9 +303,15 @@ def analyze(event, store_path, output, *, band=BAND, centroid=False):
             sample_weights=weights,
             research_details=True,
             skip_degenerate_depths=True,
+            control_depth_km=event["depth_km"] if centroid else None,
         )
         trials.append(dict(fitted, offset_km=[east, north], centroid_location=point))
     result = horizontal_solution(trials, outer_edge_km=30) if centroid else trials[0]
+    if centroid:
+        result["center_control"] = {
+            key: trials[0].get(key)
+            for key in ("mw", "centroid_depth_km", "holdout_vr_pct", "tensor_ned_nm")
+        }
     provenance = {}
     for file in (
         output / "global.mseed",

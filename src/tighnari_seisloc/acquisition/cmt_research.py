@@ -21,7 +21,8 @@ def instrument(channel):
     return "strong_motion" if channel[1:2] in ("N", "L", "G") else "broadband"
 
 
-def _component(trace, inventory, origin, band, quantity, window):
+def _component(trace, inventory, origin, band, quantity, window, *, gate=True):
+    """One component on the inversion grid; with gate=False low SNR is left to the caller."""
     rate = trace.stats.sampling_rate
     if rate < 1 or clipped_counts(trace.data, rate):
         return None, "clipped_or_bad_samples"
@@ -74,7 +75,7 @@ def _component(trace, inventory, origin, band, quantity, window):
         return None, "invalid_noise_window"
     noise = float(np.sqrt(np.mean(aligned[noise_mask] ** 2)))
     signal = float(np.sqrt(np.mean(aligned[lo:hi] ** 2)))
-    if noise <= 0 or signal / noise < MIN_SNR[instrument(trace.stats.channel)]:
+    if noise <= 0 or (gate and signal / noise < MIN_SNR[instrument(trace.stats.channel)]):
         return None, "low_snr"
     # Assign to the closest nominal geographic axis. The forward model uses the exact channel orientation.
     az, dip = np.radians([epoch.azimuth, epoch.dip])
@@ -100,8 +101,16 @@ def prepare_components(
     station_limit=MAX_STATIONS,
     distance_km=DISTANCE_KM,
     channels=("BH", "HH"),
+    pair_horizontals=False,
+    require_rotatable=False,
 ):
-    """Return data, component masks and a channel-by-channel rejection record without downloads."""
+    """Return data, component masks and a channel-by-channel rejection record without downloads.
+
+    With ``pair_horizontals`` (CAP, which rotates to R/T), two horizontals are gated
+    together on their combined SNR, so a station whose Love or Rayleigh motion lies
+    mostly on one channel keeps both. With ``require_rotatable`` a site left with
+    no vertical and no horizontal pair is dropped before it can take a station slot.
+    """
     origin = UTCDateTime(event["origin"])
     issues, provenance, choices = [], [], []
     for provider, wave, xml in inputs:
@@ -141,9 +150,11 @@ def prepare_components(
             except ValueError:
                 issues.append(dict(provider=provider, trace=sid, reason="inconsistent_segments"))
                 continue
-            row = {}
+            row, ids = {}, {}
             for trace in parts.split():
-                found, reason = _component(trace, inventory, origin, band, quantity, window)
+                found, reason = _component(
+                    trace, inventory, origin, band, quantity, window, gate=not pair_horizontals
+                )
                 if found:
                     previous = row.get(found[0])
                     if previous is None or (found[4] - found[3], found[6]) > (
@@ -151,8 +162,30 @@ def prepare_components(
                         previous[6],
                     ):
                         row[found[0]] = found
+                        ids[found[0]] = trace.id
                 else:
                     issues.append(dict(provider=provider, trace=trace.id, reason=reason))
+            if pair_horizontals and row:
+                threshold = MIN_SNR[instrument(sid.split(".")[-1])]
+                failed = []
+                if 0 in row and row[0][6] < threshold:
+                    failed.append(0)
+                if 1 in row and 2 in row:
+                    signal = np.hypot(row[1][6] * row[1][5], row[2][6] * row[2][5])
+                    if signal / np.hypot(row[1][5], row[2][5]) < threshold:
+                        failed += [1, 2]
+                else:
+                    failed += [k for k in (1, 2) if k in row and row[k][6] < threshold]
+                for k in failed:
+                    issues.append(dict(provider=provider, trace=ids[k], reason="low_snr"))
+                    row.pop(k)
+            if (pair_horizontals or require_rotatable) and row:
+                if 0 not in row and not (1 in row and 2 in row):
+                    issues.extend(
+                        dict(provider=provider, trace=ids[k], reason="no_rotatable_component")
+                        for k in row
+                    )
+                    row = {}
             if not row:
                 continue
             data = np.zeros((3, BEFORE + AFTER))
